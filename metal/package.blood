@@ -1,0 +1,23 @@
+/// `metal`: typed Apple Metal compute wrappers for Blood (device, buffers, runtime-compiled
+/// shader libraries, compute pipelines, command buffers, compute encoders, dispatch).
+///
+/// macOS only: the native shim links `Metal` and `Foundation` and compiles with ARC.
+Package {
+    name: "metal"
+    src: "."
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: ["bm_*"]
+        macos: Link {
+            c_sources: ["shim/metal_shim.m"]
+            include_dirs: ["shim"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["Metal", "Foundation"]
+        }
+    }
+    batches: [
+        Batch { name: "metal", include: ["metal/*.blood"], exclude: ["metal/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["metal/*_tests.blood"] }
+    ]
+}

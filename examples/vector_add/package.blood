@@ -1,0 +1,9 @@
+/// Example: `vector_add` — compiles a Metal compute kernel at runtime and adds two f32 vectors.
+/// Build: `blood build vector_add.main -o vector_add` from the repo root.
+Package {
+    name: "vector_add"
+    src: "."
+    entry: "vector_add.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "metal", allow_ffi: true }]
+}

@@ -1,0 +1,14 @@
+/// Example: `precompiled` — loads a precompiled `.metallib` (by file path and by bytes) and
+/// runs its `add_f32` kernel on 1024 f32 elements.
+///
+/// From the repo root:
+///   tools/build_metallib.sh
+///   blood build precompiled.main -o precompiled
+///   ./precompiled
+Package {
+    name: "precompiled_example"
+    src: "."
+    entry: "precompiled.main"
+    caps: [.Stdio, .Fs]
+    deps: [Dep { name: "metal", allow_ffi: true }]
+}

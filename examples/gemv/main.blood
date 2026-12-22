@@ -1,0 +1,415 @@
+namespace gemv
+
+const GEMV_MSL: str = """
+// f32 kernel: float4 vectorized loads, dual accumulators + 2-way unroll, simd_sum + one-barrier reduction.
+// Q4 kernel: Q4_G32 blocks of 32 weights = little-endian f32 scale + 16 packed nibble bytes;
+// weight = (nibble - 8) * scale; requires cols % 32 == 0. 128 threads/group, simd_sum reduction.
+#include <metal_stdlib>
+using namespace metal;
+
+
+inline float row_reduce_simd(float v, threadgroup float* sh, uint tid, uint tpr) {
+    uint lane = tid & 31u;
+    uint sg = tid >> 5u;
+    uint nsg = tpr >> 5u;
+    v = simd_sum(v);
+    if (lane == 0u) sh[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float out = 0.0f;
+    if ((tid & (tpr - 1u)) < 32u) {
+        float p = (lane < nsg) ? sh[sg + lane] : 0.0f;
+        p = simd_sum(p);
+        if (lane == 0u) out = p;
+    }
+    return out;
+}
+
+inline float dot_row_f4(device const float* W, device const float* x, uint64_t row_off, uint cols, uint t, uint stride) {
+    device const float* Wrow = W + row_off;
+    float acc = 0.0f;
+    uint pre = (uint)((4u - (row_off & 3u)) & 3u);
+    if (pre > cols) pre = cols;
+    for (uint k = t; k < pre; k += stride) {
+        acc += Wrow[k] * x[k];
+    }
+    uint vcnt = (cols - pre) >> 2u;
+    device const float4* W4 = reinterpret_cast<device const float4*>(Wrow + pre);
+    if (pre == 0u) {
+        device const float4* X4 = reinterpret_cast<device const float4*>(x);
+        float4 a4 = float4(0.0f);
+        for (uint k = t; k < vcnt; k += stride) {
+            a4 += W4[k] * X4[k];
+        }
+        acc += (a4.x + a4.y) + (a4.z + a4.w);
+    } else {
+        for (uint k = t; k < vcnt; k += stride) {
+            uint b = pre + (k << 2u);
+            float4 w = W4[k];
+            acc += w.x * x[b] + w.y * x[b + 1u] + w.z * x[b + 2u] + w.w * x[b + 3u];
+        }
+    }
+    uint tail = pre + (vcnt << 2u);
+    for (uint k = tail + t; k < cols; k += stride) {
+        acc += Wrow[k] * x[k];
+    }
+    return acc;
+}
+
+kernel void gemv_f4_u2(
+    device const float* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant uint& cols [[buffer(3)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint3 tgs [[threads_per_threadgroup]]
+) {
+    uint row = gid.x;
+    uint t = tid.x;
+    uint nt = tgs.x;
+    uint64_t row_off = (uint64_t)row * (uint64_t)cols;
+    device const float* Wrow = W + row_off;
+    float acc = 0.0f;
+    uint pre = (uint)((4u - (row_off & 3u)) & 3u);
+    if (pre > cols) pre = cols;
+    for (uint k = t; k < pre; k += nt) {
+        acc += Wrow[k] * x[k];
+    }
+    uint vcnt = (cols - pre) >> 2u;
+    device const float4* W4 = reinterpret_cast<device const float4*>(Wrow + pre);
+    if (pre == 0u) {
+        device const float4* X4 = reinterpret_cast<device const float4*>(x);
+        float4 a0 = float4(0.0f);
+        float4 a1 = float4(0.0f);
+        uint k = t;
+        uint s2 = nt << 1u;
+        for (; k + nt < vcnt; k += s2) {
+            a0 += W4[k] * X4[k];
+            a1 += W4[k + nt] * X4[k + nt];
+        }
+        if (k < vcnt) {
+            a0 += W4[k] * X4[k];
+        }
+        float4 a4 = a0 + a1;
+        acc += (a4.x + a4.y) + (a4.z + a4.w);
+    } else {
+        for (uint k = t; k < vcnt; k += nt) {
+            uint b = pre + (k << 2u);
+            float4 w = W4[k];
+            acc += w.x * x[b] + w.y * x[b + 1u] + w.z * x[b + 2u] + w.w * x[b + 3u];
+        }
+    }
+    uint tail = pre + (vcnt << 2u);
+    for (uint k = tail + t; k < cols; k += nt) {
+        acc += Wrow[k] * x[k];
+    }
+    threadgroup float sh[32];
+    float total = row_reduce_simd(acc, sh, t, nt);
+    if (t == 0u) y[row] = total;
+}
+
+static inline float q4_dot_4words(uint sbits, uint4 q, device const float4* xv) {
+    float scale = as_type<float>(sbits);
+    float acc = 0.0f;
+    uint w[4] = { q.x, q.y, q.z, q.w };
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        uint word = w[k];
+        float4 xlo = xv[2 * k];
+        float4 xhi = xv[2 * k + 1];
+        uint b0 = word & 0xFFu;
+        uint b1 = (word >> 8) & 0xFFu;
+        uint b2 = (word >> 16) & 0xFFu;
+        uint b3 = word >> 24;
+        acc += (float(b0 & 15u) - 8.0f) * xlo.x;
+        acc += (float(b0 >> 4) - 8.0f) * xlo.y;
+        acc += (float(b1 & 15u) - 8.0f) * xlo.z;
+        acc += (float(b1 >> 4) - 8.0f) * xlo.w;
+        acc += (float(b2 & 15u) - 8.0f) * xhi.x;
+        acc += (float(b2 >> 4) - 8.0f) * xhi.y;
+        acc += (float(b3 & 15u) - 8.0f) * xhi.z;
+        acc += (float(b3 >> 4) - 8.0f) * xhi.w;
+    }
+    return acc * scale;
+}
+
+kernel void gemv_q4_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant uint& cols [[buffer(3)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint3 tgs [[threads_per_threadgroup]]
+) {
+    uint row = gid.x;
+    uint t = tid.x;
+    uint nt = tgs.x;
+    uint blocks = cols / 32;
+    uint row_bytes = blocks * 20;
+    device const uchar* rowp = W + (uint64_t)row * row_bytes;
+    device const float4* x4 = reinterpret_cast<device const float4*>(x);
+    float acc = 0.0f;
+    for (uint b = t; b < blocks; b += nt) {
+        device const uint* w32 = reinterpret_cast<device const uint*>(rowp + b * 20);
+        uint4 q = { w32[1], w32[2], w32[3], w32[4] };
+        acc += q4_dot_4words(w32[0], q, x4 + b * 8);
+    }
+    float warp_sum = simd_sum(acc);
+    threadgroup float partials[8];
+    uint lane = t & 31u;
+    uint wid = t >> 5;
+    if (lane == 0) partials[wid] = warp_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        uint nw = (nt + 31u) >> 5;
+        float total = 0.0f;
+        for (uint w = 0; w < nw; ++w) total += partials[w];
+        y[row] = total;
+    }
+}
+"""
+
+const ROWS: u64 = 4096
+const COLS: u64 = 4096
+const THREADS_F32: u64 = 256
+const THREADS_Q4: u64 = 128
+const BATCH: u64 = 8
+const SAMPLES: u64 = 10
+const Q4_BLOCK: u64 = 20
+
+priv struct Timing {
+    wall_median_ns: u64,
+    wall_min_ns: u64,
+    gpu_median_ns: u64,
+    gpu_min_ns: u64,
+}
+
+priv fn u32_bytes(v: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(v)
+    b
+}
+
+priv fn abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 { -v } else { v }
+}
+
+priv fn run_gemv(
+    pipe: metal.Pipeline,
+    w_buf: metal.Buffer,
+    x_buf: metal.Buffer,
+    y_buf: metal.Buffer,
+    cols_bytes: Vec<u8>,
+    queue: metal.Queue,
+    threads: u64,
+) -> Timing needs { metal.MetalSys } fails { metal.Error } {
+    let warm: u64 = 0
+    while warm < 3 {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, w_buf, 0)?
+            enc.set_buffer(1, x_buf, 0)?
+            enc.set_buffer(2, y_buf, 0)?
+            enc.set_bytes(3, cols_bytes)?
+            enc.dispatch(ROWS, 1, 1, threads, 1, 1)?
+            j = j + 1
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close()
+        cb.close()
+        warm = warm + 1
+    }
+    let wall: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let gpu: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let iter: u64 = 0
+    while iter < SAMPLES {
+        let t0: u64 = std.perf.now_ns()
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, w_buf, 0)?
+            enc.set_buffer(1, x_buf, 0)?
+            enc.set_buffer(2, y_buf, 0)?
+            enc.set_bytes(3, cols_bytes)?
+            enc.dispatch(ROWS, 1, 1, threads, 1, 1)?
+            j = j + 1
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let gpu_dt: u64 = cb.gpu_time_ns()
+        let wall_dt: u64 = std.perf.now_ns() - t0
+        enc.close()
+        cb.close()
+        wall.push(wall_dt / BATCH)
+        gpu.push(gpu_dt / BATCH)
+        iter = iter + 1
+    }
+    wall.sort()
+    gpu.sort()
+    Timing {
+        wall_median_ns: wall[SAMPLES / 2],
+        wall_min_ns: wall[0],
+        gpu_median_ns: gpu[SAMPLES / 2],
+        gpu_min_ns: gpu[0],
+    }
+}
+
+priv fn print_rate(label: str, weight_bytes: u64, t: Timing) needs { std.sys.Stdio } {
+    let bytes_per_iter: u64 = weight_bytes + COLS * 4 + ROWS * 4
+    let flops: u64 = 2 * ROWS * COLS
+    let gpu_ns: u64 = if t.gpu_median_ns > 0 { t.gpu_median_ns } else { t.wall_median_ns }
+    let gbs_x10: u64 = (bytes_per_iter * 10) / gpu_ns
+    let gflops_x10: u64 = (flops * 10) / gpu_ns
+    let peak_x10: u64 = if t.gpu_min_ns > 0 { (bytes_per_iter * 10) / t.gpu_min_ns } else { 0 }
+    std.sys.Stdio.eprintln(
+        "$label: wall ${t.wall_median_ns} ns (min ${t.wall_min_ns})  gpu ${gpu_ns} ns (min ${t.gpu_min_ns})  |  ${gbs_x10 / 10}.${gbs_x10 % 10} GB/s (peak ${peak_x10 / 10}.${peak_x10 % 10})  ${gflops_x10 / 10}.${gflops_x10 % 10} GFLOP/s  ~${1000000000 / t.wall_median_ns} tok/s",
+    )
+}
+
+priv fn cpu_ref_f32(row: u64, wf: [f32], x: [f32]) -> f32 {
+    let base: u64 = row * COLS
+    let acc: f32 = 0.0f32
+    let k: u64 = 0
+    while k < COLS {
+        acc = acc + wf[base + k] * x[k]
+        k = k + 1
+    }
+    acc
+}
+
+priv fn cpu_ref_q4(row: u64, blocks: u64, x: [f32]) -> f32 {
+    let acc: f32 = 0.0f32
+    let c: u64 = 0
+    while c < COLS {
+        let blk: u64 = c / 32
+        let pos: u64 = c % 32
+        let nibble: u64 = (((row * blocks + blk) * 32 + pos) % 15) + 1
+        let wv: f32 = ((nibble.to_i32() - 8).to_f32()) * 0.05f32
+        acc = acc + wv * x[c]
+        c = c + 1
+    }
+    acc
+}
+
+priv fn run() needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    let queue = dev.new_queue()?
+    let lib = dev.new_library(GEMV_MSL)?
+    let fn_f32 = lib.new_function("gemv_f4_u2")?
+    let fn_q4 = lib.new_function("gemv_q4_simd")?
+    let pipe_f32 = dev.new_pipeline(fn_f32)?
+    let pipe_q4 = dev.new_pipeline(fn_q4)?
+    std.sys.Stdio.eprintln("device: ${dev.name()}  GEMV ${ROWS}x${COLS} (${2 * ROWS * COLS} FLOP/token)")
+
+    let x: Vec<f32> = Vec.with_capacity<f32>(COLS)
+    let k: u64 = 0
+    while k < COLS {
+        x.push(((k % 31).to_f32() - 15.0f32) * 0.1f32)
+        k = k + 1
+    }
+
+    let wf: Vec<f32> = Vec.with_capacity<f32>(ROWS * COLS)
+    let i: u64 = 0
+    while i < ROWS * COLS {
+        wf.push(((i % 97).to_f32() - 48.0f32) * 0.01f32)
+        i = i + 1
+    }
+
+    let blocks: u64 = COLS / 32
+    let wq: Vec<u8> = Vec.with_capacity<u8>(ROWS * blocks * Q4_BLOCK)
+    let r: u64 = 0
+    while r < ROWS {
+        let b: u64 = 0
+        while b < blocks {
+            wq.push_u32_le(0.05f32.to_bits())
+            let gb: u64 = r * blocks + b
+            let j: u64 = 0
+            while j < 16 {
+                let lo: u64 = ((gb * 32 + 2 * j) % 15) + 1
+                let hi: u64 = ((gb * 32 + 2 * j + 1) % 15) + 1
+                wq.push((lo | (hi << 4)).to_u8())
+                j = j + 1
+            }
+            b = b + 1
+        }
+        r = r + 1
+    }
+
+    let wf_buf = dev.new_buffer(ROWS * COLS * 4)?
+    let wq_buf = dev.new_buffer(ROWS * blocks * Q4_BLOCK)?
+    let x_buf = dev.new_buffer(COLS * 4)?
+    let yf_buf = dev.new_buffer(ROWS * 4)?
+    let yq_buf = dev.new_buffer(ROWS * 4)?
+    wf_buf.write_f32(0, wf)?
+    wq_buf.write(0, wq)?
+    x_buf.write_f32(0, x)?
+    let cols_bytes = u32_bytes(COLS.to_u32())
+
+    let f32_t: Timing = run_gemv(pipe_f32, wf_buf, x_buf, yf_buf, cols_bytes, queue, THREADS_F32)?
+    let q4_t: Timing = run_gemv(pipe_q4, wq_buf, x_buf, yq_buf, cols_bytes, queue, THREADS_Q4)?
+
+    let check_rows: [u64; 5] = [0, 1, 2, 3, 4095]
+    let bad: u64 = 0
+    let max_diff: f32 = 0.0f32
+    for row in check_rows {
+        let got_f: [f32; 1] = [0.0]
+        yf_buf.read_f32(row, mut got_f)?
+        let want_f: f32 = cpu_ref_f32(row, wf, x)
+        let df: f32 = abs_f32(got_f[0] - want_f)
+        if df > 0.05f32 { bad = bad + 1 }
+        if df > max_diff { max_diff = df }
+        let got_q: [f32; 1] = [0.0]
+        yq_buf.read_f32(row, mut got_q)?
+        let want_q: f32 = cpu_ref_q4(row, blocks, x)
+        let dq: f32 = abs_f32(got_q[0] - want_q)
+        if dq > 0.05f32 { bad = bad + 1 }
+        if dq > max_diff { max_diff = dq }
+    }
+    if bad != 0 {
+        std.sys.Stdio.eprintln("FAIL: $bad mismatches (max diff $max_diff)")
+        fail metal.Error { message: "gemv validation failed" }
+    }
+    std.sys.Stdio.eprintln("correctness: rows 0,1,2,3,4095 match CPU ref for f32 and Q4_G32 (max |diff| = $max_diff)")
+
+    print_rate("f32   ", ROWS * COLS * 4, f32_t)
+    print_rate("Q4_G32", ROWS * blocks * Q4_BLOCK, q4_t)
+    let ratio_x100: u64 = (f32_t.wall_median_ns * 100) / q4_t.wall_median_ns
+    std.sys.Stdio.eprintln("speedup Q4 vs f32: ${ratio_x100 / 100}.${ratio_x100 % 100}x (wall median)")
+
+    wf_buf.close()
+    wq_buf.close()
+    x_buf.close()
+    yf_buf.close()
+    yq_buf.close()
+    pipe_f32.close()
+    pipe_q4.close()
+    fn_f32.close()
+    fn_q4.close()
+    lib.close()
+    queue.close()
+    dev.close()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { metal.MetalSys } {
+        let ok: bool = try {
+            run()?
+            true
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("metal error: $message")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

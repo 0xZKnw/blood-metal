@@ -1,0 +1,103 @@
+namespace vector_add
+
+const ADD_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void add_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    out[i] = a[i] + b[i];
+}
+"""
+
+priv fn run() needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    let name = dev.name()
+    let unified: bool = dev.has_unified_memory()
+    let working_set: u64 = dev.recommended_working_set()
+    std.sys.Stdio.eprintln("device: $name")
+    std.sys.Stdio.eprintln("unified memory: $unified, recommended working set: $working_set bytes")
+
+    let queue = dev.new_queue()?
+    let lib = dev.new_library(ADD_MSL)?
+    let fn_add = lib.new_function("add_f32")?
+    let pipe = dev.new_pipeline(fn_add)?
+    std.sys.Stdio.eprintln("pipeline max threads per threadgroup: ${pipe.max_threads()}")
+
+    let n: u64 = 1024
+    let bytes: u64 = n * 4
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    let i: u64 = 0
+    while i < n {
+        a.push(i.to_f32() * 0.5)
+        b.push((n - i).to_f32() * 0.25)
+        i = i + 1
+    }
+
+    let buf_a = dev.new_buffer(bytes)?
+    let buf_b = dev.new_buffer(bytes)?
+    let buf_out = dev.new_buffer(bytes)?
+    buf_a.write_f32(0, a)?
+    buf_b.write_f32(0, b)?
+
+    let t0: u64 = std.perf.now_ns()
+    let cb = queue.new_command_buffer()?
+    let enc = cb.compute_encoder()?
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0, buf_a, 0)?
+    enc.set_buffer(1, buf_b, 0)?
+    enc.set_buffer(2, buf_out, 0)?
+    enc.dispatch(16, 1, 1, 64, 1, 1)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let t1: u64 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("dispatch+wait: ${t1 - t0} ns, status: ${cb.status()}")
+
+    let got: [f32; 1024] = [0.0; 1024]
+    buf_out.read_f32(0, mut got)?
+    let bad: u64 = 0
+    for k in 0..n {
+        let want: f32 = a[k] + b[k]
+        let diff: f32 = (got[k] - want).abs()
+        if diff > 1.0e-5 {
+            bad = bad + 1
+        }
+    }
+    if bad != 0 {
+        std.sys.Stdio.eprintln("FAIL: $bad mismatches")
+        fail metal.Error { message: "vector_add validation failed" }
+    }
+    std.sys.Stdio.eprintln("PASS: 1024 f32 adds match (first=${got[0]}, last=${got[1023]})")
+
+    enc.close()
+    cb.close()
+    buf_a.close()
+    buf_b.close()
+    buf_out.close()
+    pipe.close()
+    fn_add.close()
+    lib.close()
+    queue.close()
+    dev.close()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { metal.MetalSys } {
+        let ok: bool = try {
+            run()?
+            true
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("metal error: $message")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

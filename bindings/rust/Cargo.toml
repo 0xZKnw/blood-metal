@@ -1,0 +1,15 @@
+[package]
+name = "blood-metal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Safe-ish Rust binding over the blood-metal C ABI (Apple Metal compute)"
+publish = false
+
+[lib]
+name = "blood_metal"
+path = "src/lib.rs"
+
+[[example]]
+name = "smoke"
+path = "examples/smoke.rs"

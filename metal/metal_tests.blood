@@ -1,0 +1,857 @@
+namespace metal
+
+const ADD_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void add_f32(device const float* a [[buffer(0)]],
+                    device const float* b [[buffer(1)]],
+                    device float* out [[buffer(2)]],
+                    uint i [[thread_position_in_grid]]) {
+    out[i] = a[i] + b[i];
+}
+"""
+
+test "system default device exposes a name and unified memory" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        assert dev.name().len > 0
+        assert dev.has_unified_memory()
+        assert dev.recommended_working_set() > 0
+        dev.close()
+        ()
+    }
+}
+
+test "runtime-compiled add_f32 kernel computes the right values" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let queue = dev.new_queue()?
+        let lib = dev.new_library(ADD_MSL)?
+        let fn_add = lib.new_function("add_f32")?
+        let pipe = dev.new_pipeline(fn_add)?
+        let n: u64 = 256
+        let a: Vec<f32> = []
+        let b: Vec<f32> = []
+        for i in 0..n {
+            a.push(i.to_f32())
+            b.push(2.0 * i.to_f32())
+        }
+        let ba = dev.new_buffer(n * 4)?
+        let bb = dev.new_buffer(n * 4)?
+        let bo = dev.new_buffer(n * 4)?
+        ba.write_f32(0, a)?
+        bb.write_f32(0, b)?
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, ba, 0)?
+        enc.set_buffer(1, bb, 0)?
+        enc.set_buffer(2, bo, 0)?
+        enc.dispatch(4, 1, 1, 64, 1, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        assert cb.status() == Status.Completed
+        let got: [f32; 256] = [0.0; 256]
+        bo.read_f32(0, mut got)?
+        for i in 0..n {
+            assert (got[i] - (3.0 * i.to_f32())).abs() < 1.0e-5
+        }
+        enc.close()
+        cb.close()
+        ba.close()
+        bb.close()
+        bo.close()
+        pipe.close()
+        fn_add.close()
+        lib.close()
+        queue.close()
+        dev.close()
+        ()
+    }
+}
+
+test "buffer range checks and shader compile errors fail cleanly" {    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let b = dev.new_buffer(16)?
+        assert b.length() == 16
+        let data: [u8; 4] = [1, 2, 3, 4]
+        b.write(3, data)?
+        let back: [u8; 2] = [0; 2]
+        b.read(4, mut back)?
+        assert back[0] == 2 && back[1] == 3
+        let too_long: [u8; 17] = [0; 17]
+        let rejected: bool = try {
+            b.write(0, too_long)?
+            false
+        } catch {
+            Error { message } => message.contains("out of range")
+        }
+        assert rejected
+        let bad_shader: bool = try {
+            let _lib = dev.new_library("this is not metal shading language")?
+            false
+        } catch {
+            Error { message } => message.len > 0
+        }
+        assert bad_shader
+        b.close()
+        dev.close()
+        ()
+    }
+}
+
+const SCALAR_AND_TEXTURE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void add_scalar(
+    device const float* a [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant float& s [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    out[i] = a[i] + s;
+}
+
+kernel void tex_sum(
+    texture2d<float, access::read> tex [[texture(0)]],
+    device float* out [[buffer(0)]],
+    uint i [[thread_position_in_grid]]
+) {
+    out[i] = tex.read(uint2(0, 0)).r + tex.read(uint2(1, 0)).r;
+}
+"""
+
+test "heap allocates buffers and tracks usage" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let heap = dev.new_heap(1024 * 1024)?
+        assert heap.size() == 1024 * 1024
+        let b1 = heap.new_buffer(4096)?
+        let b2 = heap.new_buffer(8192)?
+        assert b1.length() == 4096 && b2.length() == 8192
+        assert heap.used_size() > 0
+        let data: [u8; 4] = [9, 8, 7, 6]
+        b1.write(0, data)?
+        let back: [u8; 4] = [0; 4]
+        b1.read(0, mut back)?
+        assert back[0] == 9 && back[3] == 6
+        b1.close()
+        b2.close()
+        heap.close()
+
+        // Private heap: buffers inherit private storage, reject CPU access, and work through blit.
+        let pheap = dev.new_heap_with_storage(1024 * 1024, .Private)?
+        let pb = pheap.new_buffer(64)?
+        assert pb.storage_mode() == StorageMode.Private
+        assert pb.contents_address() == 0
+        let rejected: bool = try {
+            pb.write(0, data)?
+            false
+        } catch {
+            Error { message } => message.contains("private")
+        }
+        assert rejected
+        let shared = dev.new_buffer(64)?
+        shared.write(0, data)?
+        let out = dev.new_buffer(64)?
+        let zeros: [u8; 4] = [0; 4]
+        out.write(0, zeros)?
+        let queue = dev.new_queue()?
+        let cb = queue.new_command_buffer()?
+        let blit = cb.blit_encoder()?
+        blit.copy_buffer(shared, 0, pb, 0, 4)?
+        blit.copy_buffer(pb, 0, out, 0, 4)?
+        blit.end()?
+        cb.commit()?
+        cb.wait()?
+        out.read(0, mut back)?
+        assert back[0] == 9 && back[3] == 6
+        blit.close()
+        cb.close()
+        out.close()
+        shared.close()
+        pb.close()
+        pheap.close()
+        queue.close()
+        dev.close()
+        ()
+    }
+}
+
+test "texture upload/readback and texture binding in a compute kernel" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let queue = dev.new_queue()?
+        let tex = dev.new_texture(4, 4, .Rgba8Unorm)?
+        assert tex.width() == 4 && tex.height() == 4 && tex.byte_size() == 64
+        let pixels: Vec<u8> = []
+        for i in 0u64..64u64 { pixels.push(i.to_u8()) }
+        tex.write(pixels)?
+        let back: [u8; 64] = [0; 64]
+        tex.read(mut back)?
+        for i in 0u64..64u64 { assert back[i] == i.to_u8() }
+
+        let ftex = dev.new_texture(2, 2, .R32Float)?
+        assert ftex.byte_size() == 16
+        let vals: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+        let bytes: Vec<u8> = []
+        for v in vals { bytes.push_u32_le(v.to_bits()) }
+        ftex.write(bytes)?
+
+        let lib = dev.new_library(SCALAR_AND_TEXTURE_MSL)?
+        let fn_tex = lib.new_function("tex_sum")?
+        let pipe = dev.new_pipeline(fn_tex)?
+        let out = dev.new_buffer(4)?
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        enc.set_pipeline(pipe)?
+        enc.set_texture(0, ftex)?
+        enc.set_buffer(0, out, 0)?
+        enc.dispatch(1, 1, 1, 1, 1, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got: [f32; 1] = [0.0]
+        out.read_f32(0, mut got)?
+        assert (got[0] - 3.0).abs() < 1.0e-6
+
+        enc.close()
+        cb.close()
+        out.close()
+        pipe.close()
+        fn_tex.close()
+        lib.close()
+        ftex.close()
+        tex.close()
+        queue.close()
+        dev.close()
+        ()
+    }
+}
+
+test "set_bytes passes a scalar parameter and shared events synchronize" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let queue = dev.new_queue()?
+        let lib = dev.new_library(SCALAR_AND_TEXTURE_MSL)?
+        let fn_add = lib.new_function("add_scalar")?
+        let pipe = dev.new_pipeline(fn_add)?
+        let a = dev.new_buffer(4)?
+        let out = dev.new_buffer(4)?
+        let input: [f32; 1] = [4.0]
+        a.write_f32(0, input)?
+        let scalar: Vec<u8> = []
+        scalar.push_u32_le(2.5f32.to_bits())
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, a, 0)?
+        enc.set_buffer(1, out, 0)?
+        enc.set_bytes(2, scalar)?
+        enc.dispatch(1, 1, 1, 1, 1, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got: [f32; 1] = [0.0]
+        out.read_f32(0, mut got)?
+        assert (got[0] - 6.5).abs() < 1.0e-6
+
+        let ev = dev.new_shared_event()?
+        assert ev.signaled_value() == 0
+        ev.set_signaled_value(3)
+        assert ev.signaled_value() == 3
+        assert ev.wait_until(3, 100)?
+        let cb2 = queue.new_command_buffer()?
+        cb2.encode_signal_event(ev, 11)?
+        cb2.commit()?
+        cb2.wait()?
+        assert ev.signaled_value() == 11
+
+        cb2.close()
+        ev.close()
+        enc.close()
+        cb.close()
+        a.close()
+        out.close()
+        pipe.close()
+        fn_add.close()
+        lib.close()
+        queue.close()
+        dev.close()
+        ()
+    }
+}
+
+const PARITY_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void version_probe(device uint* out [[buffer(0)]]) {
+    out[0] = __METAL_VERSION__;
+}
+
+kernel void add_one(
+    device const float* in [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {
+    out[i] = in[i] + 1.0f;
+}
+
+kernel void dyn_scale(
+    device const float* in [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    threadgroup float* scratch [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint gid [[thread_position_in_grid]]
+) {
+    scratch[tid] = in[gid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[gid] = scratch[tid] + scratch[0];
+}
+
+struct ArgAddArgs {
+    device const float* a [[id(0)]];
+    device float* out [[id(1)]];
+};
+
+kernel void arg_add(constant ArgAddArgs& args [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    args.out[i] = args.a[i] + 1.0f;
+}
+"""
+
+priv fn u32_from_bytes(b: [u8]) -> u32 {
+    b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24)
+}
+
+test "storage modes, private guard, contents address and no-copy alias" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let shared = dev.new_buffer(16384)?
+        assert shared.storage_mode() == StorageMode.Shared
+        let addr: u64 = shared.contents_address()
+        assert addr != 0
+
+        let alias = dev.new_buffer_no_copy(addr, 16384, .Shared)?
+        let data: [u8; 4] = [7, 8, 9, 10]
+        alias.write(0, data)?
+        let back: [u8; 4] = [0; 4]
+        shared.read(0, mut back)?
+        assert back[0] == 7 && back[3] == 10
+
+        let priv_buf = dev.new_buffer_with_storage(64, .Private)?
+        assert priv_buf.storage_mode() == StorageMode.Private
+        assert priv_buf.contents_address() == 0
+        let rejected: bool = try {
+            priv_buf.write(0, data)?
+            false
+        } catch {
+            Error { message } => message.contains("private")
+        }
+        assert rejected
+
+        alias.close()
+        priv_buf.close()
+        shared.close()
+        dev.close()
+        ()
+    }
+}
+
+test "compile options, language versions, pipeline width and device capabilities" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        assert dev.supports_family(.Metal3)
+        assert dev.argument_buffer_tier() <= 1
+        assert dev.max_buffer_length() > 0
+        assert dev.current_allocated_size() > 0
+
+        let opts = CompileOptions.new()
+        opts.set_fast_math(false)
+        opts.set_language_version(.V3_2)?
+        let lib32 = dev.new_library_with_options(PARITY_MSL, opts)?
+        let fn_probe32 = lib32.new_function("version_probe")?
+        let pipe_probe32 = dev.new_pipeline(fn_probe32)?
+        assert pipe_probe32.thread_execution_width() > 0
+        assert pipe_probe32.max_threads() >= 64
+
+        let queue = dev.new_queue()?
+        let out = dev.new_buffer(4)?
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        enc.set_pipeline(pipe_probe32)?
+        enc.set_buffer(0, out, 0)?
+        enc.dispatch(1, 1, 1, 1, 1, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let raw: [u8; 4] = [0; 4]
+        out.read(0, mut raw)?
+        let v32: u32 = u32_from_bytes(raw)
+        assert v32 >= 320u32
+
+        opts.set_language_version(.V4_0)?
+        let lib40 = dev.new_library_with_options(PARITY_MSL, opts)?
+        let fn_probe40 = lib40.new_function("version_probe")?
+        let pipe_probe40 = dev.new_pipeline(fn_probe40)?
+        let cb2 = queue.new_command_buffer()?
+        let enc2 = cb2.compute_encoder()?
+        enc2.set_pipeline(pipe_probe40)?
+        enc2.set_buffer(0, out, 0)?
+        enc2.dispatch(1, 1, 1, 1, 1, 1)?
+        enc2.end()?
+        cb2.commit()?
+        cb2.wait()?
+        out.read(0, mut raw)?
+        let v40: u32 = u32_from_bytes(raw)
+        assert v40 >= 400u32 && v40 > v32
+
+        enc2.close()
+        cb2.close()
+        pipe_probe40.close()
+        fn_probe40.close()
+        lib40.close()
+        enc.close()
+        cb.close()
+        out.close()
+        queue.close()
+        pipe_probe32.close()
+        fn_probe32.close()
+        lib32.close()
+        opts.close()
+        dev.close()
+        ()
+    }
+}
+
+test "blit encoder fill/copy and private buffer round trip" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let queue = dev.new_queue()?
+        let a = dev.new_buffer(64)?
+        let dst = dev.new_buffer(64)?
+        let filled = dev.new_buffer(64)?
+        let src_data: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        let zeros: [u8; 64] = [0; 64]
+        a.write(0, src_data)?
+        dst.write(0, zeros)?
+        filled.write(0, zeros)?
+
+        let priv_buf = dev.new_buffer_with_storage(64, .Private)?
+        let priv_out = dev.new_buffer(64)?
+        priv_out.write(0, zeros)?
+
+        let cb = queue.new_command_buffer()?
+        let blit = cb.blit_encoder()?
+        blit.fill_buffer(filled, 0, 64, 0xABu8)?
+        blit.copy_buffer(a, 0, dst, 16, 16)?
+        blit.copy_buffer(a, 0, priv_buf, 0, 16)?
+        blit.copy_buffer(priv_buf, 0, priv_out, 0, 16)?
+        blit.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let fcheck: [u8; 64] = [0; 64]
+        filled.read(0, mut fcheck)?
+        let i: u64 = 0
+        while i < 64 {
+            assert fcheck[i] == 0xABu8
+            i = i + 1
+        }
+        let dcheck: [u8; 64] = [0; 64]
+        dst.read(0, mut dcheck)?
+        assert dcheck[0] == 0 && dcheck[15] == 0
+        let j: u64 = 0
+        while j < 16 {
+            assert dcheck[16 + j] == src_data[j]
+            j = j + 1
+        }
+        let pcheck: [u8; 64] = [0; 64]
+        priv_out.read(0, mut pcheck)?
+        let k: u64 = 0
+        while k < 16 {
+            assert pcheck[k] == src_data[k]
+            k = k + 1
+        }
+        let rejected: bool = try {
+            priv_buf.write(0, src_data)?
+            false
+        } catch {
+            Error { message } => message.contains("private")
+        }
+        assert rejected
+
+        blit.close()
+        cb.close()
+        priv_out.close()
+        priv_buf.close()
+        filled.close()
+        dst.close()
+        a.close()
+        queue.close()
+        dev.close()
+        ()
+    }
+}
+
+test "texture blit copy, private texture guard and additional formats" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let queue = dev.new_queue()?
+        let t1 = dev.new_texture(2, 2, .R16Float)?
+        assert t1.byte_size() == 8
+        let t2 = dev.new_texture(2, 2, .Rg16Float)?
+        assert t2.byte_size() == 16
+        let t3 = dev.new_texture(2, 2, .Bgra8Unorm)?
+        assert t3.byte_size() == 16
+        t1.close()
+        t2.close()
+        t3.close()
+
+        let tex = dev.new_texture_with_storage(4, 4, .Rgba8Unorm, .Private)?
+        assert tex.storage_mode() == StorageMode.Private
+        let src = dev.new_buffer(64)?
+        let dst = dev.new_buffer(64)?
+        let bytes: Vec<u8> = []
+        let i: u64 = 0
+        while i < 64 {
+            bytes.push((i * 3 + 5).to_u8())
+            i = i + 1
+        }
+        src.write(0, bytes)?
+        let zeros: [u8; 64] = [0; 64]
+        dst.write(0, zeros)?
+        let rejected_cpu: bool = try {
+            tex.write(bytes)?
+            false
+        } catch {
+            Error { message } => message.contains("private")
+        }
+        assert rejected_cpu
+
+        let cb = queue.new_command_buffer()?
+        let blit = cb.blit_encoder()?
+        blit.copy_buffer_to_texture(src, 0, 16, 64, tex, 4, 4)?
+        blit.copy_texture_to_buffer(tex, dst, 0, 16, 64, 4, 4)?
+        blit.end()?
+        cb.commit()?
+        cb.wait()?
+        let back: [u8; 64] = [0; 64]
+        dst.read(0, mut back)?
+        let j: u64 = 0
+        while j < 64 {
+            assert back[j] == bytes[j]
+            j = j + 1
+        }
+
+        blit.close()
+        cb.close()
+        dst.close()
+        src.close()
+        tex.close()
+        queue.close()
+        dev.close()
+        ()
+    }
+}
+
+test "dispatch_threads, threadgroup memory and resource usage" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let queue = dev.new_queue()?
+        let lib = dev.new_library(PARITY_MSL)?
+        let fn_scale = lib.new_function("dyn_scale")?
+        let pipe = dev.new_pipeline(fn_scale)?
+        let in_v: Vec<f32> = []
+        let i: u64 = 0
+        while i < 100 {
+            in_v.push(i.to_f32())
+            i = i + 1
+        }
+        let a = dev.new_buffer(100 * 4)?
+        let out = dev.new_buffer(100 * 4)?
+        a.write_f32(0, in_v)?
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, a, 0)?
+        enc.set_buffer(1, out, 0)?
+        enc.set_threadgroup_memory_length(0, 256)?
+        enc.use_buffer(a, .Read)?
+        enc.use_buffer(out, .Write)?
+        enc.dispatch_threads(100, 1, 1, 64, 1, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got: [f32; 100] = [0.0; 100]
+        out.read_f32(0, mut got)?
+        let k: u64 = 0
+        while k < 100 {
+            let group_base: u64 = (k / 64) * 64
+            let want: f32 = k.to_f32() + group_base.to_f32()
+            assert (got[k] - want).abs() < 1.0e-4
+            k = k + 1
+        }
+        enc.close()
+        cb.close()
+        out.close()
+        a.close()
+        pipe.close()
+        fn_scale.close()
+        lib.close()
+        queue.close()
+        dev.close()
+        ()
+    }
+}
+
+test "argument buffer encoder drives a kernel" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        if dev.argument_buffer_tier() < 1u32 {
+            dev.close()
+            return
+        }
+        let queue = dev.new_queue()?
+        let lib = dev.new_library(PARITY_MSL)?
+        let fn_arg = lib.new_function("arg_add")?
+        let pipe = dev.new_pipeline(fn_arg)?
+        let a = dev.new_buffer(16)?
+        let out = dev.new_buffer(16)?
+        let input: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+        a.write_f32(0, input)?
+        let zero: [f32; 4] = [0.0; 4]
+        out.write_f32(0, zero)?
+
+        let descs: [ArgumentDescriptor; 2] = [
+            ArgumentDescriptor { kind: .BufferPointer, access: .ReadOnly, index: 0, array_length: 0, texture_type: 0 },
+            ArgumentDescriptor { kind: .BufferPointer, access: .ReadWrite, index: 1, array_length: 0, texture_type: 0 },
+        ]
+        let encd = dev.new_argument_encoder(descs)?
+        assert encd.encoded_length() > 0
+        assert encd.alignment() > 0
+        let argbuf = dev.new_buffer(encd.encoded_length() + 64)?
+        encd.set_argument_buffer(argbuf, 0)?
+        encd.set_buffer(0, a, 0)?
+        encd.set_buffer(1, out, 0)?
+
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        enc.set_pipeline(pipe)?
+        enc.set_argument_buffer(argbuf, 0, 0)?
+        enc.use_buffer(a, .Read)?
+        enc.use_buffer(out, .Write)?
+        enc.dispatch(1, 1, 1, 4, 1, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got: [f32; 4] = [0.0; 4]
+        out.read_f32(0, mut got)?
+        let i: u64 = 0
+        while i < 4 {
+            assert (got[i] - (input[i] + 1.0)).abs() < 1.0e-5
+            i = i + 1
+        }
+
+        enc.close()
+        cb.close()
+        argbuf.close()
+        encd.close()
+        out.close()
+        a.close()
+        pipe.close()
+        fn_arg.close()
+        lib.close()
+        queue.close()
+        dev.close()
+        ()
+    }
+}
+
+test "MTLEvent cross-queue sync, completion handler, queue descriptors and residency set" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let q1 = dev.new_queue()?
+        let q2 = dev.new_queue()?
+        let lib = dev.new_library(PARITY_MSL)?
+        let fn_add = lib.new_function("add_one")?
+        let pipe = dev.new_pipeline(fn_add)?
+        let a = dev.new_buffer(4)?
+        let out = dev.new_buffer(4)?
+        let input: [f32; 1] = [41.0]
+        a.write_f32(0, input)?
+
+        // MTLEvent: signal on q1, wait on q2, then compute.
+        let ev = dev.new_event()?
+        let cb1 = q1.new_command_buffer()?
+        cb1.encode_signal(ev, 1)?
+        cb1.commit()?
+        let cb2 = q2.new_command_buffer()?
+        cb2.encode_wait(ev, 1)?
+        let enc2 = cb2.compute_encoder()?
+        enc2.set_pipeline(pipe)?
+        enc2.set_buffer(0, a, 0)?
+        enc2.set_buffer(1, out, 0)?
+        enc2.dispatch(1, 1, 1, 1, 1, 1)?
+        enc2.end()?
+        let counter = dev.new_buffer(8)?
+        let zero8: [u8; 8] = [0; 8]
+        counter.write(0, zero8)?
+        cb2.add_completed_counter(counter)?
+        cb2.commit()?
+        cb2.wait_until_scheduled()?
+        cb2.wait()?
+        cb1.wait()?
+        let t0: u64 = std.perf.now_ns()
+        let observed: bool = false
+        while !observed && (std.perf.now_ns() - t0) < 2000000000u64 {
+            let cbytes: [u8; 8] = [0; 8]
+            counter.read(0, mut cbytes)?
+            if cbytes[0] != 0 {
+                observed = true
+            }
+        }
+        assert observed
+        let got: [f32; 1] = [0.0]
+        out.read_f32(0, mut got)?
+        assert (got[0] - 42.0).abs() < 1.0e-5
+
+        // Command buffer variants.
+        let cb_u = q1.new_command_buffer_unretained()?
+        cb_u.commit()?
+        cb_u.wait()?
+        let cb_d = q1.new_command_buffer_with_descriptor(true)?
+        cb_d.commit()?
+        cb_d.wait()?
+        cb_d.close()
+        cb_u.close()
+
+        // Residency set.
+        if dev.supports_residency_sets() {
+            let rs = dev.new_residency_set()?
+            rs.add_buffer(a)?
+            rs.add_buffer(out)?
+            rs.commit()?
+            rs.request_residency()?
+            assert rs.allocation_count() == 2
+            q1.add_residency_set(rs)?
+            q1.remove_residency_set(rs)?
+            rs.end_residency()?
+            rs.close()
+        }
+
+        enc2.close()
+        cb2.close()
+        cb1.close()
+        counter.close()
+        ev.close()
+        out.close()
+        a.close()
+        pipe.close()
+        fn_add.close()
+        lib.close()
+        q2.close()
+        q1.close()
+        dev.close()
+        ()
+    }
+}
+
+test "capture API reports support and round-trips when enabled" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let supported: bool = capture_supported()
+        if supported {
+            let path = "/tmp/blood-metal-capture-${std.perf.now_ns()}.gputrace"
+            start_capture(dev, path)?
+            let q = dev.new_queue()?
+            let cb = q.new_command_buffer()?
+            cb.commit()?
+            cb.wait()?
+            stop_capture()
+            cb.close()
+            q.close()
+        }
+        dev.close()
+        ()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_encode_no_alloc(
+    cb: CommandBuffer,
+    pipe: Pipeline,
+    in_buf: Buffer,
+    out_buf: Buffer,
+) needs { MetalSys } fails { Error } {
+    let enc = cb.compute_encoder()?
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0, in_buf, 0)?
+    enc.set_buffer(1, out_buf, 0)?
+    enc.dispatch(1, 1, 1, 1, 1, 1)?
+    enc.end()?
+    enc.close()
+}
+
+test "debug labels, groups, kernel timing and zero-allocation hot encode" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let queue = dev.new_queue()?
+        queue.set_label("blood-metal test queue")?
+        let lib = dev.new_library(PARITY_MSL)?
+        let fn_add = lib.new_function("add_one")?
+        let pipe = dev.new_pipeline(fn_add)?
+        let a = dev.new_buffer(4)?
+        let out = dev.new_buffer(4)?
+        let input: [f32; 1] = [5.0]
+        a.write_f32(0, input)?
+
+        let cb = queue.new_command_buffer()?
+        cb.set_label("profiled add_one")?
+        cb.push_debug_group("outer")?
+        let enc = cb.compute_encoder()?
+        enc.set_label("add_one encoder")?
+        enc.push_debug_group("inner")?
+        enc.insert_debug_signpost("before dispatch")?
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, a, 0)?
+        enc.set_buffer(1, out, 0)?
+        enc.dispatch(1, 1, 1, 1, 1, 1)?
+        enc.pop_debug_group()?
+        enc.insert_debug_signpost("after dispatch")?
+        enc.end()?
+        enc.close()
+        cb.pop_debug_group()?
+        cb.commit()?
+        cb.wait()?
+        let gpu_ns: u64 = cb.gpu_time_ns()
+        let kernel_ns: u64 = cb.kernel_time_ns()
+        assert gpu_ns > 0
+        assert kernel_ns > 0
+        let got: [f32; 1] = [0.0]
+        out.read_f32(0, mut got)?
+        assert (got[0] - 6.0).abs() < 1.0e-5
+
+        // @budget(max_heap_allocs: 0) proves the typed encode path allocates no Blood heap.
+        let cb2 = queue.new_command_buffer()?
+        hot_encode_no_alloc(cb2, pipe, a, out)?
+        cb2.commit()?
+        cb2.wait()?
+        let got2: [f32; 1] = [0.0]
+        out.read_f32(0, mut got2)?
+        assert (got2[0] - 6.0).abs() < 1.0e-5
+
+        cb2.close()
+        cb.close()
+        out.close()
+        a.close()
+        pipe.close()
+        fn_add.close()
+        lib.close()
+        queue.close()
+        dev.close()
+        ()
+    }
+}

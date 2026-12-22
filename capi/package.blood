@@ -1,0 +1,29 @@
+/// `metal_capi`: narrow handle-based C ABI over the `metal` package's Objective-C shim.
+///
+/// Build the shared library from the repository root:
+///   blood build metal_capi --release --emit cdylib \
+///       --emit-header capi/include/blood_metal.h -o capi/libbloodmetal.dylib
+///
+/// Every entry point returns 0 (`BM_OK`) on success; a non-zero status is one of the shim's
+/// `BM_ERR_*` codes, and `blood_metal_last_error` holds the thread-local Metal message.
+/// Handles are opaque `u64` tokens owned by the caller; release them with `blood_metal_release`.
+Package {
+    name: "metal_capi"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        // "bm_*" are the Objective-C shim symbols this package binds directly;
+        // "blood_metal_*" are the C ABI symbols this package exports.
+        symbols: ["bm_*", "blood_metal_*"]
+        macos: Link {
+            frameworks: ["Metal", "Foundation"]
+        }
+    }
+    deps: [
+        // Brings in the Objective-C Metal shim (`metal/shim/metal_shim.m`) and its frameworks.
+        Dep { name: "metal", allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "capi", include: ["capi/*.blood"] }
+    ]
+}

@@ -1,0 +1,120 @@
+namespace precompiled
+
+/// Path relative to the current working directory; run the built binary from the repo root.
+const LIB_PATH: str = "examples/precompiled/add.metallib"
+
+const N: u64 = 1024
+const THREADS_PER_GROUP: u64 = 64
+const GROUPS: u64 = N / THREADS_PER_GROUP
+
+priv fn expected(k: u64) -> f32 {
+    (k.to_f32() * 0.5) + ((N - k).to_f32() * 0.25)
+}
+
+priv fn verify(got: [f32; 1024], label: str) needs { std.sys.Stdio } fails { metal.Error } {
+    let bad: u64 = 0
+    for k in 0..N {
+        let want: f32 = expected(k)
+        let diff: f32 = (got[k] - want).abs()
+        if diff > 1.0e-5 {
+            bad = bad + 1
+        }
+    }
+    if bad != 0 {
+        std.sys.Stdio.eprintln("FAIL: $label had $bad mismatches")
+        fail metal.Error { message: "precompiled add_f32 validation failed ($label)" }
+    }
+    std.sys.Stdio.eprintln("PASS: $label (1024 f32 adds match: first=${got[0]}, last=${got[1023]})")
+}
+
+/// Runs `add_f32` from a loaded library and checks every result.
+priv fn run_add(
+    dev: metal.Device,
+    queue: metal.Queue,
+    lib: metal.Library,
+    label: str,
+) needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let fn_add = lib.new_function("add_f32")?
+    let pipe = dev.new_pipeline(fn_add)?
+    std.sys.Stdio.eprintln("$label: pipeline max threads per threadgroup = ${pipe.max_threads()}")
+
+    let bytes: u64 = N * 4
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    for k in 0..N {
+        a.push(k.to_f32() * 0.5)
+        b.push((N - k).to_f32() * 0.25)
+    }
+
+    let buf_a = dev.new_buffer(bytes)?
+    let buf_b = dev.new_buffer(bytes)?
+    let buf_out = dev.new_buffer(bytes)?
+    buf_a.write_f32(0, a)?
+    buf_b.write_f32(0, b)?
+
+    let cb = queue.new_command_buffer()?
+    let enc = cb.compute_encoder()?
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0, buf_a, 0)?
+    enc.set_buffer(1, buf_b, 0)?
+    enc.set_buffer(2, buf_out, 0)?
+    enc.dispatch(GROUPS, 1, 1, THREADS_PER_GROUP, 1, 1)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    let got: [f32; 1024] = [0.0; 1024]
+    buf_out.read_f32(0, mut got)?
+
+    // Release Metal objects before validating so a mismatch still cleans up.
+    enc.close()
+    cb.close()
+    buf_a.close()
+    buf_b.close()
+    buf_out.close()
+    pipe.close()
+    fn_add.close()
+
+    verify(got, label)?
+}
+
+priv fn run() needs { metal.MetalSys, std.sys.Fs, std.sys.Stdio } fails { metal.Error, std.sys.IoError } {
+    let dev = metal.Device.system_default()?
+    let queue = dev.new_queue()?
+    let dev_name = dev.name()
+    std.sys.Stdio.eprintln("device: $dev_name, library: $LIB_PATH")
+
+    // 1. Load the precompiled .metallib straight from disk (newLibraryWithFile:).
+    let lib_file = dev.new_library_from_file(LIB_PATH)?
+    run_add(dev, queue, lib_file, "new_library_from_file")?
+    lib_file.close()
+
+    // 2. Read the same .metallib into bytes and load it from memory (newLibraryWithData:).
+    let data: Vec<u8> = std.sys.Fs.read(LIB_PATH)?
+    std.sys.Stdio.eprintln("metallib size: ${data.len()} bytes")
+    let lib_bytes = dev.new_library_from_bytes(data.view_of())?
+    run_add(dev, queue, lib_bytes, "new_library_from_bytes")?
+    lib_bytes.close()
+
+    queue.close()
+    dev.close()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    provide { metal.MetalSys } {
+        let ok: bool = try {
+            run()?
+            true
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("metal error: $message")
+                false
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("I/O error: cannot read $LIB_PATH; build it with tools/build_metallib.sh and run from the repo root")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

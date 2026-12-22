@@ -1,0 +1,23 @@
+name: ci
+
+# Apple Silicon + Metal GPU required (local machine or self-hosted runner).
+# GitHub-hosted macOS runners may not expose a Metal device, so run manually there.
+on:
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.19
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Test
+        run: make test
+      - name: Build and run example
+        run: |
+          make example
+          ./vector_add

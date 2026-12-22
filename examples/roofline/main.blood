@@ -1,0 +1,970 @@
+namespace perfprobe
+
+const PROBE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+// Read-only bandwidth with float4 loads. Each thread sums `k` float4 values
+// spaced by `stride` (grid size in threads), so accesses stay coalesced.
+kernel void read_f4(
+    device const float4* in [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& k [[buffer(2)]],
+    constant uint& stride [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint idx = tid;
+    float4 acc = float4(0.0f);
+    for (uint i = 0; i < k; ++i) {
+        acc += in[idx];
+        idx += stride;
+    }
+    out[tid] = (acc.x + acc.y) + (acc.z + acc.w);
+}
+
+// Scalar-load comparison: same bytes read, 4x more loads per thread.
+kernel void read_f1(
+    device const float* in [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& k [[buffer(2)]],
+    constant uint& stride [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint idx = tid;
+    float acc = 0.0f;
+    for (uint i = 0; i < k; ++i) {
+        acc += in[idx];
+        idx += stride;
+    }
+    out[tid] = acc;
+}
+
+// Copy kernel: each thread copies `k` float4 values spaced by `stride`.
+kernel void copy_f4(
+    device const float4* in [[buffer(0)]],
+    device float4* out [[buffer(1)]],
+    constant uint& k [[buffer(2)]],
+    constant uint& stride [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    uint idx = tid;
+    for (uint i = 0; i < k; ++i) {
+        out[idx] = in[idx];
+        idx += stride;
+    }
+}
+
+// Fill a float buffer with a constant using the GPU (avoids a slow host loop).
+kernel void fill_f32(
+    device float* out [[buffer(0)]],
+    constant float& v [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    out[tid] = v;
+}
+
+// fp32 FMA throughput: 8 independent accumulator chains, 4 unrolled FMA steps
+// per loop iteration (32 FMAs = 64 FLOPs per iteration per thread).
+kernel void fma_peak(
+    device const float* coef [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& iters [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    float m0 = coef[0],  a0 = coef[1];
+    float m1 = coef[2],  a1 = coef[3];
+    float m2 = coef[4],  a2 = coef[5];
+    float m3 = coef[6],  a3 = coef[7];
+    float m4 = coef[8],  a4 = coef[9];
+    float m5 = coef[10], a5 = coef[11];
+    float m6 = coef[12], a6 = coef[13];
+    float m7 = coef[14], a7 = coef[15];
+    float tb = (float)(tid & 63u) * 1.0e-6f;
+    float acc0 = coef[16] + tb;
+    float acc1 = coef[17] + tb * 2.0f;
+    float acc2 = coef[18] + tb * 3.0f;
+    float acc3 = coef[19] + tb * 4.0f;
+    float acc4 = coef[20] + tb * 5.0f;
+    float acc5 = coef[21] + tb * 6.0f;
+    float acc6 = coef[22] + tb * 7.0f;
+    float acc7 = coef[23] + tb * 8.0f;
+    for (uint it = 0; it < iters; ++it) {
+        acc0 = fma(acc0, m0, a0); acc1 = fma(acc1, m1, a1);
+        acc2 = fma(acc2, m2, a2); acc3 = fma(acc3, m3, a3);
+        acc4 = fma(acc4, m4, a4); acc5 = fma(acc5, m5, a5);
+        acc6 = fma(acc6, m6, a6); acc7 = fma(acc7, m7, a7);
+        acc0 = fma(acc0, m0, a0); acc1 = fma(acc1, m1, a1);
+        acc2 = fma(acc2, m2, a2); acc3 = fma(acc3, m3, a3);
+        acc4 = fma(acc4, m4, a4); acc5 = fma(acc5, m5, a5);
+        acc6 = fma(acc6, m6, a6); acc7 = fma(acc7, m7, a7);
+        acc0 = fma(acc0, m0, a0); acc1 = fma(acc1, m1, a1);
+        acc2 = fma(acc2, m2, a2); acc3 = fma(acc3, m3, a3);
+        acc4 = fma(acc4, m4, a4); acc5 = fma(acc5, m5, a5);
+        acc6 = fma(acc6, m6, a6); acc7 = fma(acc7, m7, a7);
+        acc0 = fma(acc0, m0, a0); acc1 = fma(acc1, m1, a1);
+        acc2 = fma(acc2, m2, a2); acc3 = fma(acc3, m3, a3);
+        acc4 = fma(acc4, m4, a4); acc5 = fma(acc5, m5, a5);
+        acc6 = fma(acc6, m6, a6); acc7 = fma(acc7, m7, a7);
+    }
+    out[tid] = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
+}
+
+// Tiny kernel for launch/encoding overhead: one 32-thread threadgroup.
+kernel void tiny_op(
+    device const float* in [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& k [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    out[tid] = in[tid] * (float)k + 1.0f;
+}
+"""
+
+const READ_FLOATS: u64 = 33554432 // 128 MiB
+const READ_N4: u64 = 8388608
+const COPY_FLOATS: u64 = 16777216 // 64 MiB
+const COPY_N4: u64 = 4194304
+const BATCH: u64 = 8
+const SAMPLES: u64 = 7
+const WARMUP: u64 = 2
+
+const FMA_TG: u64 = 256
+const FMA_GROUPS: u64 = 256
+const FMA_THREADS: u64 = FMA_TG * FMA_GROUPS // 65536
+const FMA_ITERS: u64 = 1024
+const FMA_STEPS_PER_ITER: u64 = 4
+const FMA_CHAINS: u64 = 8
+const FMA_FLOPS: u64 = FMA_THREADS * FMA_ITERS * FMA_STEPS_PER_ITER * FMA_CHAINS * 2
+
+const LAUNCH_BATCH: u64 = 512
+const LAUNCH_SAMPLES: u64 = 7
+
+priv struct Stats {
+    wall_med_ns: u64,
+    wall_min_ns: u64,
+    gpu_med_ns: u64,
+    gpu_min_ns: u64,
+}
+
+priv struct LaunchStats {
+    enc_med_ns: u64,
+    enc_min_ns: u64,
+    gpu_med_ns: u64,
+    gpu_min_ns: u64,
+    wall_med_ns: u64,
+    wall_min_ns: u64,
+}
+
+priv fn u32_bytes(v: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(v)
+    b
+}
+
+priv fn fmt_x100(v: u64) -> str {
+    let whole: u64 = v / 100
+    let frac: u64 = v % 100
+    if frac < 10 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn ns_x100_us(ns: u64) -> str {
+    fmt_x100(ns / 10)
+}
+
+priv fn stats_from(mut walls: Vec<u64>, mut gpus: Vec<u64>) -> Stats {
+    walls.sort()
+    gpus.sort()
+    let mid: u64 = walls.len() / 2
+    Stats {
+        wall_med_ns: walls[mid],
+        wall_min_ns: walls[0],
+        gpu_med_ns: gpus[mid],
+        gpu_min_ns: gpus[0],
+    }
+}
+
+priv fn check_close(
+    buf: metal.Buffer,
+    count: u64,
+    want: f32,
+    label: str,
+) -> () needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let head: [f32; 8] = [0.0; 8]
+    buf.read_f32(0, mut head)?
+    let tail: [f32; 8] = [0.0; 8]
+    buf.read_f32(count - 8, mut tail)?
+    let i: u64 = 0
+    while i < 8 {
+        let hv: f32 = head[i]
+        if (hv - want).abs() > 0.001f32 {
+            std.sys.Stdio.eprintln("SANITY FAIL $label head[$i]: got $hv want $want")
+            fail metal.Error { message: "sanity check failed" }
+        }
+        let tv: f32 = tail[i]
+        if (tv - want).abs() > 0.001f32 {
+            std.sys.Stdio.eprintln("SANITY FAIL $label tail[$i]: got $tv want $want")
+            fail metal.Error { message: "sanity check failed" }
+        }
+        i = i + 1
+    }
+}
+
+priv fn check_range(
+    buf: metal.Buffer,
+    count: u64,
+    lo: f32,
+    hi: f32,
+    label: str,
+) -> () needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let head: [f32; 8] = [0.0; 8]
+    buf.read_f32(0, mut head)?
+    let tail: [f32; 8] = [0.0; 8]
+    buf.read_f32(count - 8, mut tail)?
+    let i: u64 = 0
+    while i < 8 {
+        let hv: f32 = head[i]
+        if !(hv > lo && hv < hi) {
+            std.sys.Stdio.eprintln("SANITY FAIL $label head[$i]: got $hv outside ($lo, $hi)")
+            fail metal.Error { message: "sanity check failed" }
+        }
+        let tv: f32 = tail[i]
+        if !(tv > lo && tv < hi) {
+            std.sys.Stdio.eprintln("SANITY FAIL $label tail[$i]: got $tv outside ($lo, $hi)")
+            fail metal.Error { message: "sanity check failed" }
+        }
+        i = i + 1
+    }
+}
+
+// --- Read-only bandwidth --------------------------------------------------------------------
+
+priv fn bench_read_f4(
+    queue: metal.Queue,
+    pipe: metal.Pipeline,
+    in_buf: metal.Buffer,
+    out_buf: metal.Buffer,
+    n4: u64,
+    k: u64,
+    tg: u64,
+) -> Stats needs { metal.MetalSys } fails { metal.Error } {
+    let nthreads: u64 = n4 / k
+    let groups: u64 = nthreads / tg
+    let k_bytes: Vec<u8> = u32_bytes(k.to_u32())
+    let stride_bytes: Vec<u8> = u32_bytes(nthreads.to_u32())
+
+    let warm: u64 = 0
+    while warm < WARMUP {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, in_buf, 0)?
+            enc.set_buffer(1, out_buf, 0)?
+            enc.set_bytes(2, k_bytes)?
+            enc.set_bytes(3, stride_bytes)?
+            enc.dispatch(groups, 1, 1, tg, 1, 1)?
+            j = j + 1
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close()
+        cb.close()
+        warm = warm + 1
+    }
+    let walls: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let gpus: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let it: u64 = 0
+    while it < SAMPLES {
+        let t0: u64 = std.perf.now_ns()
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, in_buf, 0)?
+            enc.set_buffer(1, out_buf, 0)?
+            enc.set_bytes(2, k_bytes)?
+            enc.set_bytes(3, stride_bytes)?
+            enc.dispatch(groups, 1, 1, tg, 1, 1)?
+            j = j + 1
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let dt: u64 = std.perf.now_ns() - t0
+        let g: u64 = cb.gpu_time_ns()
+        enc.close()
+        cb.close()
+        walls.push(dt / BATCH)
+        gpus.push(g / BATCH)
+        it = it + 1
+    }
+    stats_from(mut walls, mut gpus)
+}
+
+priv fn bench_read_f1(
+    queue: metal.Queue,
+    pipe: metal.Pipeline,
+    in_buf: metal.Buffer,
+    out_buf: metal.Buffer,
+    n_floats: u64,
+    k: u64,
+    tg: u64,
+) -> Stats needs { metal.MetalSys } fails { metal.Error } {
+    let nthreads: u64 = n_floats / k
+    let groups: u64 = nthreads / tg
+    let k_bytes: Vec<u8> = u32_bytes(k.to_u32())
+    let stride_bytes: Vec<u8> = u32_bytes(nthreads.to_u32())
+
+    let warm: u64 = 0
+    while warm < WARMUP {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, in_buf, 0)?
+            enc.set_buffer(1, out_buf, 0)?
+            enc.set_bytes(2, k_bytes)?
+            enc.set_bytes(3, stride_bytes)?
+            enc.dispatch(groups, 1, 1, tg, 1, 1)?
+            j = j + 1
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close()
+        cb.close()
+        warm = warm + 1
+    }
+    let walls: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let gpus: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let it: u64 = 0
+    while it < SAMPLES {
+        let t0: u64 = std.perf.now_ns()
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, in_buf, 0)?
+            enc.set_buffer(1, out_buf, 0)?
+            enc.set_bytes(2, k_bytes)?
+            enc.set_bytes(3, stride_bytes)?
+            enc.dispatch(groups, 1, 1, tg, 1, 1)?
+            j = j + 1
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let dt: u64 = std.perf.now_ns() - t0
+        let g: u64 = cb.gpu_time_ns()
+        enc.close()
+        cb.close()
+        walls.push(dt / BATCH)
+        gpus.push(g / BATCH)
+        it = it + 1
+    }
+    stats_from(mut walls, mut gpus)
+}
+
+// --- Copy bandwidth -------------------------------------------------------------------------
+
+priv fn bench_copy_f4(
+    queue: metal.Queue,
+    pipe: metal.Pipeline,
+    src_buf: metal.Buffer,
+    dst_buf: metal.Buffer,
+    n4: u64,
+    k: u64,
+    tg: u64,
+) -> Stats needs { metal.MetalSys } fails { metal.Error } {
+    let nthreads: u64 = n4 / k
+    let groups: u64 = nthreads / tg
+    let k_bytes: Vec<u8> = u32_bytes(k.to_u32())
+    let stride_bytes: Vec<u8> = u32_bytes(nthreads.to_u32())
+
+    let warm: u64 = 0
+    while warm < WARMUP {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, src_buf, 0)?
+            enc.set_buffer(1, dst_buf, 0)?
+            enc.set_bytes(2, k_bytes)?
+            enc.set_bytes(3, stride_bytes)?
+            enc.dispatch(groups, 1, 1, tg, 1, 1)?
+            j = j + 1
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close()
+        cb.close()
+        warm = warm + 1
+    }
+    let walls: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let gpus: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let it: u64 = 0
+    while it < SAMPLES {
+        let t0: u64 = std.perf.now_ns()
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, src_buf, 0)?
+            enc.set_buffer(1, dst_buf, 0)?
+            enc.set_bytes(2, k_bytes)?
+            enc.set_bytes(3, stride_bytes)?
+            enc.dispatch(groups, 1, 1, tg, 1, 1)?
+            j = j + 1
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let dt: u64 = std.perf.now_ns() - t0
+        let g: u64 = cb.gpu_time_ns()
+        enc.close()
+        cb.close()
+        walls.push(dt / BATCH)
+        gpus.push(g / BATCH)
+        it = it + 1
+    }
+    stats_from(mut walls, mut gpus)
+}
+
+priv fn bench_blit_copy(
+    queue: metal.Queue,
+    src_buf: metal.Buffer,
+    dst_buf: metal.Buffer,
+    bytes: u64,
+) -> Stats needs { metal.MetalSys } fails { metal.Error } {
+    let warm: u64 = 0
+    while warm < WARMUP {
+        let cb = queue.new_command_buffer()?
+        let blit = cb.blit_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            blit.copy_buffer(src_buf, 0, dst_buf, 0, bytes)?
+            j = j + 1
+        }
+        blit.end()?
+        cb.commit()?
+        cb.wait()?
+        blit.close()
+        cb.close()
+        warm = warm + 1
+    }
+    let walls: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let gpus: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let it: u64 = 0
+    while it < SAMPLES {
+        let t0: u64 = std.perf.now_ns()
+        let cb = queue.new_command_buffer()?
+        let blit = cb.blit_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            blit.copy_buffer(src_buf, 0, dst_buf, 0, bytes)?
+            j = j + 1
+        }
+        blit.end()?
+        cb.commit()?
+        cb.wait()?
+        let dt: u64 = std.perf.now_ns() - t0
+        let g: u64 = cb.gpu_time_ns()
+        blit.close()
+        cb.close()
+        walls.push(dt / BATCH)
+        gpus.push(g / BATCH)
+        it = it + 1
+    }
+    stats_from(mut walls, mut gpus)
+}
+
+// --- fp32 FMA throughput --------------------------------------------------------------------
+
+priv fn bench_fma(
+    queue: metal.Queue,
+    pipe: metal.Pipeline,
+    coef_buf: metal.Buffer,
+    out_buf: metal.Buffer,
+) -> Stats needs { metal.MetalSys } fails { metal.Error } {
+    let iters_bytes: Vec<u8> = u32_bytes(FMA_ITERS.to_u32())
+    let warm: u64 = 0
+    while warm < WARMUP {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, coef_buf, 0)?
+            enc.set_buffer(1, out_buf, 0)?
+            enc.set_bytes(2, iters_bytes)?
+            enc.dispatch(FMA_GROUPS, 1, 1, FMA_TG, 1, 1)?
+            j = j + 1
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close()
+        cb.close()
+        warm = warm + 1
+    }
+    let walls: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let gpus: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let it: u64 = 0
+    while it < SAMPLES {
+        let t0: u64 = std.perf.now_ns()
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let j: u64 = 0
+        while j < BATCH {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, coef_buf, 0)?
+            enc.set_buffer(1, out_buf, 0)?
+            enc.set_bytes(2, iters_bytes)?
+            enc.dispatch(FMA_GROUPS, 1, 1, FMA_TG, 1, 1)?
+            j = j + 1
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let dt: u64 = std.perf.now_ns() - t0
+        let g: u64 = cb.gpu_time_ns()
+        enc.close()
+        cb.close()
+        walls.push(dt / BATCH)
+        gpus.push(g / BATCH)
+        it = it + 1
+    }
+    stats_from(mut walls, mut gpus)
+}
+
+// --- Launch / encoding overhead -------------------------------------------------------------
+
+priv fn bench_launch(
+    queue: metal.Queue,
+    pipe: metal.Pipeline,
+    in_buf: metal.Buffer,
+    out_buf: metal.Buffer,
+    k_bytes: Vec<u8>,
+    rebind: bool,
+) -> LaunchStats needs { metal.MetalSys } fails { metal.Error } {
+    let warm: u64 = 0
+    while warm < WARMUP {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        if !rebind {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, in_buf, 0)?
+            enc.set_buffer(1, out_buf, 0)?
+            enc.set_bytes(2, k_bytes)?
+        }
+        let j: u64 = 0
+        while j < LAUNCH_BATCH {
+            if rebind {
+                enc.set_pipeline(pipe)?
+                enc.set_buffer(0, in_buf, 0)?
+                enc.set_buffer(1, out_buf, 0)?
+                enc.set_bytes(2, k_bytes)?
+            }
+            enc.dispatch(1, 1, 1, 32, 1, 1)?
+            j = j + 1
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close()
+        cb.close()
+        warm = warm + 1
+    }
+    let encs: Vec<u64> = Vec.with_capacity<u64>(LAUNCH_SAMPLES)
+    let gpus: Vec<u64> = Vec.with_capacity<u64>(LAUNCH_SAMPLES)
+    let walls: Vec<u64> = Vec.with_capacity<u64>(LAUNCH_SAMPLES)
+    let it: u64 = 0
+    while it < LAUNCH_SAMPLES {
+        let t0: u64 = std.perf.now_ns()
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        if !rebind {
+            enc.set_pipeline(pipe)?
+            enc.set_buffer(0, in_buf, 0)?
+            enc.set_buffer(1, out_buf, 0)?
+            enc.set_bytes(2, k_bytes)?
+        }
+        let te0: u64 = std.perf.now_ns()
+        let j: u64 = 0
+        while j < LAUNCH_BATCH {
+            if rebind {
+                enc.set_pipeline(pipe)?
+                enc.set_buffer(0, in_buf, 0)?
+                enc.set_buffer(1, out_buf, 0)?
+                enc.set_bytes(2, k_bytes)?
+            }
+            enc.dispatch(1, 1, 1, 32, 1, 1)?
+            j = j + 1
+        }
+        let te1: u64 = std.perf.now_ns()
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let t1: u64 = std.perf.now_ns()
+        let g: u64 = cb.gpu_time_ns()
+        enc.close()
+        cb.close()
+        encs.push((te1 - te0) / LAUNCH_BATCH)
+        gpus.push(g / LAUNCH_BATCH)
+        walls.push((t1 - t0) / LAUNCH_BATCH)
+        it = it + 1
+    }
+    encs.sort()
+    gpus.sort()
+    walls.sort()
+    let mid: u64 = LAUNCH_SAMPLES / 2
+    LaunchStats {
+        enc_med_ns: encs[mid],
+        enc_min_ns: encs[0],
+        gpu_med_ns: gpus[mid],
+        gpu_min_ns: gpus[0],
+        wall_med_ns: walls[mid],
+        wall_min_ns: walls[0],
+    }
+}
+
+priv fn bench_empty_cb(queue: metal.Queue) -> Stats needs { metal.MetalSys } fails { metal.Error } {
+    let empty_samples: u64 = 21
+    let warm: u64 = 0
+    while warm < 3 {
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close()
+        cb.close()
+        warm = warm + 1
+    }
+    let walls: Vec<u64> = Vec.with_capacity<u64>(empty_samples)
+    let gpus: Vec<u64> = Vec.with_capacity<u64>(empty_samples)
+    let it: u64 = 0
+    while it < empty_samples {
+        let t0: u64 = std.perf.now_ns()
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let dt: u64 = std.perf.now_ns() - t0
+        let g: u64 = cb.gpu_time_ns()
+        enc.close()
+        cb.close()
+        walls.push(dt)
+        gpus.push(g)
+        it = it + 1
+    }
+    stats_from(mut walls, mut gpus)
+}
+
+// --- Report helpers -------------------------------------------------------------------------
+
+priv fn print_read_row(label: str, threads: u64, tg: u64, bytes: u64, s: Stats) needs { std.sys.Stdio } {
+    let use_med: u64 = if s.gpu_med_ns > 0 { s.gpu_med_ns } else { s.wall_med_ns }
+    let use_min: u64 = if s.gpu_min_ns > 0 { s.gpu_min_ns } else { s.wall_min_ns }
+    let med_x100: u64 = (bytes * 100) / use_med
+    let peak_x100: u64 = (bytes * 100) / use_min
+    let wall_x100: u64 = (bytes * 100) / s.wall_med_ns
+    let gmed: str = ns_x100_us(s.gpu_med_ns)
+    let gmin: str = ns_x100_us(s.gpu_min_ns)
+    let wmed: str = ns_x100_us(s.wall_med_ns)
+    let wmin: str = ns_x100_us(s.wall_min_ns)
+    let med_s: str = fmt_x100(med_x100)
+    let peak_s: str = fmt_x100(peak_x100)
+    let wall_s: str = fmt_x100(wall_x100)
+    std.sys.Stdio.eprintln(
+        "$label threads=$threads tg=$tg | gpu med $gmed us, min $gmin us | wall med $wmed us, min $wmin us | $med_s GB/s gpu-med ($wall_s wall), peak $peak_s GB/s",
+    )
+}
+
+priv fn print_copy_row(label: str, bytes_moved: u64, s: Stats) needs { std.sys.Stdio } {
+    let use_med: u64 = if s.gpu_med_ns > 0 { s.gpu_med_ns } else { s.wall_med_ns }
+    let use_min: u64 = if s.gpu_min_ns > 0 { s.gpu_min_ns } else { s.wall_min_ns }
+    let med_x100: u64 = (bytes_moved * 100) / use_med
+    let peak_x100: u64 = (bytes_moved * 100) / use_min
+    let wall_x100: u64 = (bytes_moved * 100) / s.wall_med_ns
+    let gmed: str = ns_x100_us(s.gpu_med_ns)
+    let gmin: str = ns_x100_us(s.gpu_min_ns)
+    let wmed: str = ns_x100_us(s.wall_med_ns)
+    let wmin: str = ns_x100_us(s.wall_min_ns)
+    let med_s: str = fmt_x100(med_x100)
+    let peak_s: str = fmt_x100(peak_x100)
+    let wall_s: str = fmt_x100(wall_x100)
+    std.sys.Stdio.eprintln(
+        "$label | gpu med $gmed us, min $gmin us | wall med $wmed us, min $wmin us | $med_s GB/s r+w gpu-med ($wall_s wall), peak $peak_s GB/s",
+    )
+}
+
+priv fn print_launch_row(label: str, r: LaunchStats) needs { std.sys.Stdio } {
+    let em: str = ns_x100_us(r.enc_med_ns)
+    let en: str = ns_x100_us(r.enc_min_ns)
+    let gm: str = ns_x100_us(r.gpu_med_ns)
+    let gn: str = ns_x100_us(r.gpu_min_ns)
+    let wm: str = ns_x100_us(r.wall_med_ns)
+    let wn: str = ns_x100_us(r.wall_min_ns)
+    std.sys.Stdio.eprintln(
+        "$label | encode med $em us (min $en) | gpu med $gm us (min $gn) | wall med $wm us/dispatch (min $wn)",
+    )
+}
+
+priv fn fill_f32(
+    queue: metal.Queue,
+    pipe: metal.Pipeline,
+    buf: metal.Buffer,
+    count: u64,
+    value: f32,
+    tg: u64,
+) -> () needs { metal.MetalSys } fails { metal.Error } {
+    let v_bytes: Vec<u8> = u32_bytes(value.to_bits())
+    let cb = queue.new_command_buffer()?
+    let enc = cb.compute_encoder()?
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0, buf, 0)?
+    enc.set_bytes(1, v_bytes)?
+    enc.dispatch(count / tg, 1, 1, tg, 1, 1)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    enc.close()
+    cb.close()
+}
+
+// Host-side arithmetic loop to compare Blood codegen across build flags.
+@overflow(wrap)
+priv fn host_math_loop(iters: u64) -> u64 needs { std.sys.Stdio } {
+    let t0: u64 = std.perf.now_ns()
+    let a: f32 = 1.000001f32
+    let b: f32 = 0.000001f32
+    let acc: f32 = 0.5f32
+    let i: u64 = 0
+    while i < iters {
+        acc = acc * a + b
+        i = i + 1
+    }
+    let dt: u64 = std.perf.now_ns() - t0
+    let bits: u64 = acc.to_bits().to_u64()
+    let ns_x100: u64 = dt * 100 / iters
+    let ns_s: str = fmt_x100(ns_x100)
+    std.sys.Stdio.eprintln("host math loop: $iters iters in $dt ns (${ns_s} ns/iter), acc bits=$bits")
+    dt
+}
+
+priv fn run() needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    let queue = dev.new_queue()?
+    let lib = dev.new_library(PROBE_MSL)?
+    let fn_read_f4 = lib.new_function("read_f4")?
+    let fn_read_f1 = lib.new_function("read_f1")?
+    let fn_copy_f4 = lib.new_function("copy_f4")?
+    let fn_fma = lib.new_function("fma_peak")?
+    let fn_tiny = lib.new_function("tiny_op")?
+    let fn_fill = lib.new_function("fill_f32")?
+    let pipe_read_f4 = dev.new_pipeline(fn_read_f4)?
+    let pipe_read_f1 = dev.new_pipeline(fn_read_f1)?
+    let pipe_copy_f4 = dev.new_pipeline(fn_copy_f4)?
+    let pipe_fma = dev.new_pipeline(fn_fma)?
+    let pipe_tiny = dev.new_pipeline(fn_tiny)?
+    let pipe_fill = dev.new_pipeline(fn_fill)?
+    let dev_name: str = dev.name()
+    let unified: bool = dev.has_unified_memory()
+    let working_set: u64 = dev.recommended_working_set()
+    let max_threads: u64 = pipe_read_f4.max_threads()
+    let simd_width: u64 = pipe_read_f4.thread_execution_width()
+    std.sys.Stdio.eprintln(
+        "device: $dev_name | unified=$unified | recommended_working_set=$working_set bytes | max_threads=$max_threads | simd_width=$simd_width | BATCH=$BATCH SAMPLES=$SAMPLES",
+    )
+
+    // Fill device buffers with 1.0f on the GPU; all-one data gives exact
+    // expected sums for the read/copy sanity checks.
+    let read_buf = dev.new_buffer(READ_FLOATS * 4)?
+    let read_out = dev.new_buffer(1048576 * 4)?
+    let copy_src = dev.new_buffer(COPY_FLOATS * 4)?
+    let copy_dst = dev.new_buffer(COPY_FLOATS * 4)?
+    fill_f32(queue, pipe_fill, read_buf, READ_FLOATS, 1.0f32, 256)?
+    fill_f32(queue, pipe_fill, copy_src, COPY_FLOATS, 1.0f32, 256)?
+    check_close(read_buf, READ_FLOATS, 1.0f32, "fill read_buf")?
+    check_close(copy_src, COPY_FLOATS, 1.0f32, "fill copy_src")?
+    let tiny_in = dev.new_buffer(32 * 4)?
+    let tiny_out = dev.new_buffer(32 * 4)?
+    let tiny_host: Vec<f32> = []
+    let th: u64 = 0
+    while th < 32 {
+        tiny_host.push(1.0f32)
+        th = th + 1
+    }
+    tiny_in.write_f32(0, tiny_host)?
+
+    let read_bytes: u64 = READ_FLOATS * 4
+    let copy_bytes_moved: u64 = COPY_FLOATS * 4 * 2 // read 64 MiB + write 64 MiB
+    std.sys.Stdio.eprintln("\n== 1. Read-only bandwidth (128 MiB buffer, ${BATCH} kernels/command buffer) ==")
+
+    let r1 = bench_read_f4(queue, pipe_read_f4, read_buf, read_out, READ_N4, 8, 256)?
+    check_close(read_out, READ_N4 / 8, 32.0f32, "read_f4 k=8")?
+    print_read_row("read_f4 k=8 ", READ_N4 / 8, 256, read_bytes, r1)
+
+    let r2 = bench_read_f4(queue, pipe_read_f4, read_buf, read_out, READ_N4, 16, 256)?
+    check_close(read_out, READ_N4 / 16, 64.0f32, "read_f4 k=16")?
+    print_read_row("read_f4 k=16", READ_N4 / 16, 256, read_bytes, r2)
+
+    let r3 = bench_read_f4(queue, pipe_read_f4, read_buf, read_out, READ_N4, 32, 256)?
+    check_close(read_out, READ_N4 / 32, 128.0f32, "read_f4 k=32")?
+    print_read_row("read_f4 k=32", READ_N4 / 32, 256, read_bytes, r3)
+
+    let r4 = bench_read_f4(queue, pipe_read_f4, read_buf, read_out, READ_N4, 64, 256)?
+    check_close(read_out, READ_N4 / 64, 256.0f32, "read_f4 k=64")?
+    print_read_row("read_f4 k=64", READ_N4 / 64, 256, read_bytes, r4)
+
+    let r5 = bench_read_f4(queue, pipe_read_f4, read_buf, read_out, READ_N4, 16, 512)?
+    check_close(read_out, READ_N4 / 16, 64.0f32, "read_f4 k=16 tg=512")?
+    print_read_row("read_f4 k=16", READ_N4 / 16, 512, read_bytes, r5)
+
+    let r6 = bench_read_f1(queue, pipe_read_f1, read_buf, read_out, READ_FLOATS, 64, 256)?
+    check_close(read_out, READ_FLOATS / 64, 64.0f32, "read_f1 k=64")?
+    print_read_row("read_f1 k=64", READ_FLOATS / 64, 256, read_bytes, r6)
+
+    std.sys.Stdio.eprintln("\n== 2. Copy bandwidth (64 MiB -> 64 MiB, ${BATCH} copies/command buffer) ==")
+    let c1 = bench_copy_f4(queue, pipe_copy_f4, copy_src, copy_dst, COPY_N4, 1, 256)?
+    check_close(copy_dst, COPY_FLOATS, 1.0f32, "copy_f4 k=1")?
+    print_copy_row("copy_f4 k=1 (4M threads)", copy_bytes_moved, c1)
+
+    let c2 = bench_copy_f4(queue, pipe_copy_f4, copy_src, copy_dst, COPY_N4, 4, 256)?
+    check_close(copy_dst, COPY_FLOATS, 1.0f32, "copy_f4 k=4")?
+    print_copy_row("copy_f4 k=4 (1M threads)", copy_bytes_moved, c2)
+
+    let c3 = bench_blit_copy(queue, copy_src, copy_dst, COPY_FLOATS * 4)?
+    check_close(copy_dst, COPY_FLOATS, 1.0f32, "blit copy")?
+    print_copy_row("blit copy_buffer 64 MiB", copy_bytes_moved, c3)
+
+    std.sys.Stdio.eprintln("\n== 3. f32 FMA throughput (${FMA_THREADS} threads, ${FMA_ITERS} iters x 32 FMA, ${BATCH} kernels/command buffer) ==")
+    let coef: Vec<f32> = Vec.with_capacity<f32>(24)
+    let ci: u64 = 0
+    while ci < 8 {
+        coef.push(0.999f32 + 0.0001f32 * ci.to_f32())
+        coef.push(0.001f32 + 0.0002f32 * ci.to_f32())
+        ci = ci + 1
+    }
+    let ci2: u64 = 0
+    while ci2 < 8 {
+        coef.push(0.5f32 + 0.05f32 * ci2.to_f32())
+        ci2 = ci2 + 1
+    }
+    let coef_buf = dev.new_buffer(24 * 4)?
+    coef_buf.write_f32(0, coef)?
+    let fma_out = dev.new_buffer(FMA_THREADS * 4)?
+    let f1 = bench_fma(queue, pipe_fma, coef_buf, fma_out)?
+
+    // Reference for thread 0 (tb = 0) on CPU.
+    let ref_acc: [f32; 8] = [0.0; 8]
+    let ri: u64 = 0
+    while ri < 8 {
+        ref_acc[ri] = coef[16 + ri]
+        ri = ri + 1
+    }
+    let step: u64 = 0
+    while step < FMA_ITERS * FMA_STEPS_PER_ITER {
+        let ch: u64 = 0
+        while ch < 8 {
+            ref_acc[ch] = ref_acc[ch] * coef[2 * ch] + coef[2 * ch + 1]
+            ch = ch + 1
+        }
+        step = step + 1
+    }
+    let ref_sum: f32 = ((ref_acc[0] + ref_acc[1]) + (ref_acc[2] + ref_acc[3])) + ((ref_acc[4] + ref_acc[5]) + (ref_acc[6] + ref_acc[7]))
+    let fma_got: [f32; 1] = [0.0; 1]
+    fma_out.read_f32(0, mut fma_got)?
+    let fma_got0: f32 = fma_got[0]
+    if (fma_got0 - ref_sum).abs() > 0.1f32 {
+        std.sys.Stdio.eprintln("SANITY FAIL fma_peak thread0: got $fma_got0 ref $ref_sum")
+        fail metal.Error { message: "fma sanity check failed" }
+    }
+    check_range(fma_out, FMA_THREADS, 0.0f32, 1000.0f32, "fma_peak")?
+    let fma_med: u64 = if f1.gpu_med_ns > 0 { f1.gpu_med_ns } else { f1.wall_med_ns }
+    let fma_min: u64 = if f1.gpu_min_ns > 0 { f1.gpu_min_ns } else { f1.wall_min_ns }
+    let gflops_med_x100: u64 = (FMA_FLOPS * 100) / fma_med
+    let gflops_peak_x100: u64 = (FMA_FLOPS * 100) / fma_min
+    let gmed_s: str = ns_x100_us(f1.gpu_med_ns)
+    let gmin_s: str = ns_x100_us(f1.gpu_min_ns)
+    let wmed_s: str = ns_x100_us(f1.wall_med_ns)
+    let gf_med_s: str = fmt_x100(gflops_med_x100)
+    let gf_peak_s: str = fmt_x100(gflops_peak_x100)
+    let flop_whole: u64 = FMA_FLOPS / 1000000000
+    let flop_frac: u64 = (FMA_FLOPS % 1000000000) / 100000000
+    std.sys.Stdio.eprintln(
+        "fma_peak (thread0 got $fma_got0, cpu ref $ref_sum) | gpu med $gmed_s us, min $gmin_s us | wall med $wmed_s us | $gf_med_s GFLOP/s gpu-med, peak $gf_peak_s GFLOP/s (${flop_whole}.${flop_frac} GFLOP/kernel)",
+    )
+
+    std.sys.Stdio.eprintln("\n== 4. Launch/encoding overhead (tiny 32-thread kernel, ${LAUNCH_BATCH} dispatches/command buffer) ==")
+    let k2_bytes: Vec<u8> = u32_bytes(2u32)
+    let l_rebind = bench_launch(queue, pipe_tiny, tiny_in, tiny_out, k2_bytes, true)?
+    check_close(tiny_out, 32, 3.0f32, "tiny rebind")?
+    print_launch_row("rebind each dispatch (pipeline+2 buffers+set_bytes+dispatch)", l_rebind)
+    let l_once = bench_launch(queue, pipe_tiny, tiny_in, tiny_out, k2_bytes, false)?
+    check_close(tiny_out, 32, 3.0f32, "tiny bind-once")?
+    print_launch_row("bind once, then dispatch only                                ", l_once)
+    let l_empty = bench_empty_cb(queue)?
+    let em_s: str = ns_x100_us(l_empty.wall_med_ns)
+    let en_s: str = ns_x100_us(l_empty.wall_min_ns)
+    let eg_s: str = ns_x100_us(l_empty.gpu_med_ns)
+    std.sys.Stdio.eprintln(
+        "empty command buffer roundtrip (new CB + compute encoder + end + commit + wait): median $em_s us, min $en_s us, gpu $eg_s us",
+    )
+
+    let hold: u64 = host_math_loop(50000000)
+
+    read_out.close()
+    read_buf.close()
+    copy_dst.close()
+    copy_src.close()
+    tiny_out.close()
+    tiny_in.close()
+    coef_buf.close()
+    fma_out.close()
+    pipe_fill.close()
+    fn_fill.close()
+    pipe_tiny.close()
+    pipe_fma.close()
+    pipe_copy_f4.close()
+    pipe_read_f1.close()
+    pipe_read_f4.close()
+    fn_tiny.close()
+    fn_fma.close()
+    fn_copy_f4.close()
+    fn_read_f1.close()
+    fn_read_f4.close()
+    lib.close()
+    queue.close()
+    dev.close()
+    if hold == 0 { std.sys.Stdio.eprintln("unreachable") }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { metal.MetalSys } {
+        let ok: bool = try {
+            run()?
+            true
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("metal error: $message")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

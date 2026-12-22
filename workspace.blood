@@ -1,0 +1,3 @@
+Workspace {
+    members: ["examples/roofline", "metal", "examples/vector_add", "examples/gemv", "examples/precompiled", "capi"]
+}

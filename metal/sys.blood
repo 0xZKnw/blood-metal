@@ -1,0 +1,149 @@
+/// `metal`: safe-ish typed wrappers over Apple Metal for Blood.
+/// All Objective-C and Metal calls live in `shim/metal_shim.m`; this package only sees opaque
+/// `u64` handles and plain C scalars/slices through `MetalSys`.
+namespace metal
+
+pub shareable extern service MetalSys {
+    priv fn bm_last_error(mut buf: [u8]) -> u64 = "bm_last_error";
+
+    priv fn bm_device_system_default(mut out_device: u64) -> i32 = "bm_device_system_default";
+    priv fn bm_device_name(device: u64, mut buf: [u8]) -> u64 = "bm_device_name";
+    priv fn bm_device_has_unified_memory(device: u64) -> i32 = "bm_device_has_unified_memory";
+    priv fn bm_device_recommended_working_set(device: u64) -> u64 = "bm_device_recommended_working_set";
+
+    priv fn bm_device_new_buffer(device: u64, length: u64, mut out_buffer: u64) -> i32 = "bm_device_new_buffer";
+    priv fn bm_device_new_queue(device: u64, mut out_queue: u64) -> i32 = "bm_device_new_queue";
+    priv fn bm_device_new_library(device: u64, source: [u8], mut out_library: u64) -> i32 = "bm_device_new_library";
+    priv fn bm_device_new_library_from_file(device: u64, path: [u8], mut out_library: u64) -> i32 = "bm_device_new_library_from_file";
+    priv fn bm_device_new_library_from_bytes(device: u64, data: [u8], mut out_library: u64) -> i32 = "bm_device_new_library_from_bytes";
+    priv fn bm_library_new_function(library: u64, name: [u8], mut out_function: u64) -> i32 = "bm_library_new_function";
+    priv fn bm_device_new_pipeline(device: u64, function: u64, mut out_pipeline: u64) -> i32 = "bm_device_new_pipeline";
+    priv fn bm_pipeline_max_threads(pipeline: u64) -> u64 = "bm_pipeline_max_threads";
+
+    priv fn bm_buffer_length(buffer: u64) -> u64 = "bm_buffer_length";
+    priv fn bm_buffer_write(buffer: u64, offset: u64, src: [u8]) -> i32 = "bm_buffer_write";
+    priv fn bm_buffer_read(buffer: u64, offset: u64, mut dst: [u8]) -> i32 = "bm_buffer_read";
+    priv fn bm_buffer_write_f32(buffer: u64, elem_offset: u64, src: [f32]) -> i32 = "bm_buffer_write_f32";
+    priv fn bm_buffer_read_f32(buffer: u64, elem_offset: u64, mut dst: [f32]) -> i32 = "bm_buffer_read_f32";
+
+    priv fn bm_device_new_heap(device: u64, size: u64, mut out_heap: u64) -> i32 = "bm_device_new_heap";
+    priv fn bm_heap_size(heap: u64) -> u64 = "bm_heap_size";
+    priv fn bm_heap_used_size(heap: u64) -> u64 = "bm_heap_used_size";
+    priv fn bm_heap_max_available_size(heap: u64) -> u64 = "bm_heap_max_available_size";
+    priv fn bm_heap_new_buffer(heap: u64, length: u64, mut out_buffer: u64) -> i32 = "bm_heap_new_buffer";
+
+    priv fn bm_device_new_texture_2d(device: u64, width: u64, height: u64, format: u32, mut out_texture: u64) -> i32 = "bm_device_new_texture_2d";
+    priv fn bm_texture_width(texture: u64) -> u64 = "bm_texture_width";
+    priv fn bm_texture_height(texture: u64) -> u64 = "bm_texture_height";
+    priv fn bm_texture_byte_size(texture: u64) -> u64 = "bm_texture_byte_size";
+    priv fn bm_texture_replace_bytes(texture: u64, src: [u8]) -> i32 = "bm_texture_replace_bytes";
+    priv fn bm_texture_read_bytes(texture: u64, mut dst: [u8]) -> i32 = "bm_texture_read_bytes";
+    priv fn bm_encoder_set_texture(encoder: u64, index: u64, texture: u64) -> i32 = "bm_encoder_set_texture";
+
+    priv fn bm_device_new_sampler(device: u64, filter: u32, address_mode: u32, mut out_sampler: u64) -> i32 = "bm_device_new_sampler";
+    priv fn bm_encoder_set_sampler(encoder: u64, index: u64, sampler: u64) -> i32 = "bm_encoder_set_sampler";
+
+    priv fn bm_device_new_shared_event(device: u64, mut out_event: u64) -> i32 = "bm_device_new_shared_event";
+    priv fn bm_shared_event_signaled_value(event: u64) -> u64 = "bm_shared_event_signaled_value";
+    priv fn bm_shared_event_set_signaled_value(event: u64, value: u64) = "bm_shared_event_set_signaled_value";
+    priv fn bm_shared_event_wait_until(event: u64, value: u64, timeout_ms: u64) -> i32 = "bm_shared_event_wait_until";
+    priv fn bm_cb_encode_signal_event(cb: u64, event: u64, value: u64) -> i32 = "bm_cb_encode_signal_event";
+    priv fn bm_cb_encode_wait_event(cb: u64, event: u64, value: u64) -> i32 = "bm_cb_encode_wait_event";
+
+    priv fn bm_queue_new_command_buffer(queue: u64, mut out_cb: u64) -> i32 = "bm_queue_new_command_buffer";
+    priv fn bm_cb_new_compute_encoder(cb: u64, mut out_encoder: u64) -> i32 = "bm_cb_new_compute_encoder";
+    priv fn bm_encoder_set_pipeline(encoder: u64, pipeline: u64) -> i32 = "bm_encoder_set_pipeline";
+    priv fn bm_encoder_set_buffer(encoder: u64, index: u64, buffer: u64, offset: u64) -> i32 = "bm_encoder_set_buffer";
+    priv fn bm_encoder_set_bytes(encoder: u64, index: u64, src: [u8]) -> i32 = "bm_encoder_set_bytes";
+    priv fn bm_encoder_dispatch(
+        encoder: u64,
+        gx: u64,
+        gy: u64,
+        gz: u64,
+        tx: u64,
+        ty: u64,
+        tz: u64,
+    ) -> i32 = "bm_encoder_dispatch";
+    priv fn bm_encoder_end(encoder: u64) -> i32 = "bm_encoder_end";
+    priv fn bm_cb_commit(cb: u64) -> i32 = "bm_cb_commit";
+    priv fn bm_cb_wait(cb: u64) -> i32 = "bm_cb_wait";
+    priv fn bm_cb_status(cb: u64) -> i32 = "bm_cb_status";
+    priv fn bm_cb_gpu_time_ns(cb: u64) -> u64 = "bm_cb_gpu_time_ns";
+    priv fn bm_cb_error(cb: u64, mut buf: [u8]) -> u64 = "bm_cb_error";
+
+    priv fn bm_device_new_buffer_mode(device: u64, length: u64, storage: u32, mut out_buffer: u64) -> i32 = "bm_device_new_buffer_mode";
+    priv fn bm_device_new_buffer_no_copy(device: u64, ptr: u64, length: u64, storage: u32, mut out_buffer: u64) -> i32 = "bm_device_new_buffer_no_copy";
+    priv fn bm_buffer_storage_mode(buffer: u64) -> u32 = "bm_buffer_storage_mode";
+    priv fn bm_buffer_contents_ptr(buffer: u64) -> u64 = "bm_buffer_contents_ptr";
+
+    priv fn bm_device_supports_family(device: u64, family: u32) -> i32 = "bm_device_supports_family";
+    priv fn bm_device_argument_buffer_tier(device: u64) -> u32 = "bm_device_argument_buffer_tier";
+    priv fn bm_device_max_buffer_length(device: u64) -> u64 = "bm_device_max_buffer_length";
+    priv fn bm_device_current_allocated_size(device: u64) -> u64 = "bm_device_current_allocated_size";
+    priv fn bm_device_supports_residency_sets(device: u64) -> i32 = "bm_device_supports_residency_sets";
+
+    priv fn bm_device_new_library_with_options(device: u64, source: [u8], options: u64, mut out_library: u64) -> i32 = "bm_device_new_library_with_options";
+    priv fn bm_compile_options_new() -> u64 = "bm_compile_options_new";
+    priv fn bm_compile_options_set_fast_math(options: u64, enabled: i32) = "bm_compile_options_set_fast_math";
+    priv fn bm_compile_options_set_language_version(options: u64, version: u32) -> i32 = "bm_compile_options_set_language_version";
+    priv fn bm_pipeline_thread_execution_width(pipeline: u64) -> u64 = "bm_pipeline_thread_execution_width";
+
+    priv fn bm_device_new_heap_mode(device: u64, size: u64, storage: u32, mut out_heap: u64) -> i32 = "bm_device_new_heap_mode";
+
+    priv fn bm_device_new_texture_2d_mode(device: u64, width: u64, height: u64, format: u32, storage: u32, mut out_texture: u64) -> i32 = "bm_device_new_texture_2d_mode";
+    priv fn bm_texture_storage_mode(texture: u64) -> u32 = "bm_texture_storage_mode";
+
+    priv fn bm_device_new_event(device: u64, mut out_event: u64) -> i32 = "bm_device_new_event";
+
+    priv fn bm_device_new_argument_encoder(device: u64, entries: [u8], mut out_encoder: u64) -> i32 = "bm_device_new_argument_encoder";
+    priv fn bm_argument_encoder_encoded_length(encoder: u64) -> u64 = "bm_argument_encoder_encoded_length";
+    priv fn bm_argument_encoder_alignment(encoder: u64) -> u64 = "bm_argument_encoder_alignment";
+    priv fn bm_argument_encoder_set_argument_buffer(encoder: u64, buffer: u64, offset: u64) -> i32 = "bm_argument_encoder_set_argument_buffer";
+    priv fn bm_argument_encoder_set_buffer(encoder: u64, index: u64, buffer: u64, offset: u64) -> i32 = "bm_argument_encoder_set_buffer";
+    priv fn bm_argument_encoder_set_texture(encoder: u64, index: u64, texture: u64) -> i32 = "bm_argument_encoder_set_texture";
+    priv fn bm_argument_encoder_set_sampler(encoder: u64, index: u64, sampler: u64) -> i32 = "bm_argument_encoder_set_sampler";
+    priv fn bm_encoder_set_argument_buffer(encoder: u64, buffer: u64, offset: u64, index: u64) -> i32 = "bm_encoder_set_argument_buffer";
+
+    priv fn bm_device_new_residency_set(device: u64, mut out_set: u64) -> i32 = "bm_device_new_residency_set";
+    priv fn bm_residency_set_add_buffer(set: u64, buffer: u64) -> i32 = "bm_residency_set_add_buffer";
+    priv fn bm_residency_set_commit(set: u64) -> i32 = "bm_residency_set_commit";
+    priv fn bm_residency_set_request(set: u64) -> i32 = "bm_residency_set_request";
+    priv fn bm_residency_set_end(set: u64) -> i32 = "bm_residency_set_end";
+    priv fn bm_residency_set_allocation_count(set: u64) -> u64 = "bm_residency_set_allocation_count";
+    priv fn bm_queue_add_residency_set(queue: u64, set: u64) -> i32 = "bm_queue_add_residency_set";
+    priv fn bm_queue_remove_residency_set(queue: u64, set: u64) -> i32 = "bm_queue_remove_residency_set";
+
+    priv fn bm_queue_new_command_buffer_unretained(queue: u64, mut out_cb: u64) -> i32 = "bm_queue_new_command_buffer_unretained";
+    priv fn bm_queue_new_command_buffer_with_descriptor(queue: u64, retained: i32, mut out_cb: u64) -> i32 = "bm_queue_new_command_buffer_with_descriptor";
+    priv fn bm_cb_new_blit_encoder(cb: u64, mut out_blit: u64) -> i32 = "bm_cb_new_blit_encoder";
+    priv fn bm_encoder_dispatch_threads(encoder: u64, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64) -> i32 = "bm_encoder_dispatch_threads";
+    priv fn bm_encoder_set_threadgroup_memory_length(encoder: u64, index: u64, length: u64) -> i32 = "bm_encoder_set_threadgroup_memory_length";
+    priv fn bm_encoder_use_buffer(encoder: u64, buffer: u64, usage: u32) -> i32 = "bm_encoder_use_buffer";
+    priv fn bm_encoder_use_texture(encoder: u64, texture: u64, usage: u32) -> i32 = "bm_encoder_use_texture";
+    priv fn bm_encoder_use_heap(encoder: u64, heap: u64) -> i32 = "bm_encoder_use_heap";
+
+    priv fn bm_blit_fill_buffer(blit: u64, buffer: u64, offset: u64, length: u64, value: u8) -> i32 = "bm_blit_fill_buffer";
+    priv fn bm_blit_copy_buffer(blit: u64, src: u64, src_offset: u64, dst: u64, dst_offset: u64, length: u64) -> i32 = "bm_blit_copy_buffer";
+    priv fn bm_blit_copy_buffer_to_texture(blit: u64, buffer: u64, buffer_offset: u64, bytes_per_row: u64, bytes_per_image: u64, texture: u64, width: u64, height: u64) -> i32 = "bm_blit_copy_buffer_to_texture";
+    priv fn bm_blit_copy_texture_to_buffer(blit: u64, texture: u64, buffer: u64, buffer_offset: u64, bytes_per_row: u64, bytes_per_image: u64, width: u64, height: u64) -> i32 = "bm_blit_copy_texture_to_buffer";
+    priv fn bm_blit_end(blit: u64) -> i32 = "bm_blit_end";
+
+    priv fn bm_cb_wait_until_scheduled(cb: u64) -> i32 = "bm_cb_wait_until_scheduled";
+    priv fn bm_cb_add_completed_counter(cb: u64, counter_addr: u64) -> i32 = "bm_cb_add_completed_counter";
+
+    priv fn bm_queue_set_label(queue: u64, label: [u8]) -> i32 = "bm_queue_set_label";
+    priv fn bm_cb_set_label(cb: u64, label: [u8]) -> i32 = "bm_cb_set_label";
+    priv fn bm_encoder_set_label(encoder: u64, label: [u8]) -> i32 = "bm_encoder_set_label";
+    priv fn bm_encoder_insert_debug_signpost(encoder: u64, label: [u8]) -> i32 = "bm_encoder_insert_debug_signpost";
+    priv fn bm_encoder_push_debug_group(encoder: u64, label: [u8]) -> i32 = "bm_encoder_push_debug_group";
+    priv fn bm_encoder_pop_debug_group(encoder: u64) -> i32 = "bm_encoder_pop_debug_group";
+    priv fn bm_cb_push_debug_group(cb: u64, label: [u8]) -> i32 = "bm_cb_push_debug_group";
+    priv fn bm_cb_pop_debug_group(cb: u64) -> i32 = "bm_cb_pop_debug_group";
+    priv fn bm_cb_kernel_time_ns(cb: u64) -> u64 = "bm_cb_kernel_time_ns";
+
+    priv fn bm_capture_supported() -> i32 = "bm_capture_supported";
+    priv fn bm_device_start_capture(device: u64, path: [u8]) -> i32 = "bm_device_start_capture";
+    priv fn bm_stop_capture() -> i32 = "bm_stop_capture";
+
+    priv fn bm_release(handle: u64) = "bm_release";
+}

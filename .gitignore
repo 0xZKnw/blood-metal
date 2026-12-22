@@ -1,0 +1,15 @@
+.blood/
+.DS_Store
+target/
+/vector_add
+/gemv_bench
+/roofline_bench
+/precompiled
+*.o
+*.air
+*.dylib
+*.a
+bindings/rust/target/
+__pycache__/
+*.pyc
+examples/precompiled/add.metallib

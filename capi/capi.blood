@@ -1,0 +1,859 @@
+/// `metal_capi`: C ABI entry points over the `bm_*` shim in `metal/shim`.
+///
+/// The typed `metal` wrappers keep their resource handles private (and `MetalSys`'s `bm_*`
+/// methods are package-private), so a handle-based C ABI binds the shim directly through the
+/// local `Shim` extern service. There are no allocations or copies beyond the shim's own
+/// pointer/length validation.
+namespace metal_capi
+
+/// Raw `bm_*` functions from `metal/shim/metal_shim.m` (same thread-local error and checks as the
+/// typed Blood wrappers). The `metal` dependency compiles and links the shim; this package only
+/// declares the subset it forwards.
+priv extern service Shim {
+    fn bm_last_error(mut buf: [u8]) -> u64 = "bm_last_error";
+
+    fn bm_device_system_default(mut out_device: u64) -> i32 = "bm_device_system_default";
+    fn bm_device_name(device: u64, mut buf: [u8]) -> u64 = "bm_device_name";
+    fn bm_device_has_unified_memory(device: u64) -> i32 = "bm_device_has_unified_memory";
+    fn bm_device_recommended_working_set(device: u64) -> u64 = "bm_device_recommended_working_set";
+
+    fn bm_device_new_buffer(device: u64, length: u64, mut out_buffer: u64) -> i32 = "bm_device_new_buffer";
+    fn bm_device_new_queue(device: u64, mut out_queue: u64) -> i32 = "bm_device_new_queue";
+    fn bm_device_new_library(device: u64, source: [u8], mut out_library: u64) -> i32 = "bm_device_new_library";
+    fn bm_library_new_function(library: u64, name: [u8], mut out_function: u64) -> i32 = "bm_library_new_function";
+    fn bm_device_new_pipeline(device: u64, function: u64, mut out_pipeline: u64) -> i32 = "bm_device_new_pipeline";
+    fn bm_pipeline_max_threads(pipeline: u64) -> u64 = "bm_pipeline_max_threads";
+
+    fn bm_buffer_length(buffer: u64) -> u64 = "bm_buffer_length";
+    fn bm_buffer_write(buffer: u64, offset: u64, src: [u8]) -> i32 = "bm_buffer_write";
+    fn bm_buffer_read(buffer: u64, offset: u64, mut dst: [u8]) -> i32 = "bm_buffer_read";
+    fn bm_buffer_write_f32(buffer: u64, elem_offset: u64, src: [f32]) -> i32 = "bm_buffer_write_f32";
+    fn bm_buffer_read_f32(buffer: u64, elem_offset: u64, mut dst: [f32]) -> i32 = "bm_buffer_read_f32";
+
+    fn bm_queue_new_command_buffer(queue: u64, mut out_cb: u64) -> i32 = "bm_queue_new_command_buffer";
+    fn bm_cb_new_compute_encoder(cb: u64, mut out_encoder: u64) -> i32 = "bm_cb_new_compute_encoder";
+    fn bm_encoder_set_pipeline(encoder: u64, pipeline: u64) -> i32 = "bm_encoder_set_pipeline";
+    fn bm_encoder_set_buffer(encoder: u64, index: u64, buffer: u64, offset: u64) -> i32 = "bm_encoder_set_buffer";
+    fn bm_encoder_set_bytes(encoder: u64, index: u64, src: [u8]) -> i32 = "bm_encoder_set_bytes";
+    fn bm_encoder_dispatch(
+        encoder: u64,
+        gx: u64,
+        gy: u64,
+        gz: u64,
+        tx: u64,
+        ty: u64,
+        tz: u64,
+    ) -> i32 = "bm_encoder_dispatch";
+    fn bm_encoder_end(encoder: u64) -> i32 = "bm_encoder_end";
+    fn bm_cb_commit(cb: u64) -> i32 = "bm_cb_commit";
+    fn bm_cb_wait(cb: u64) -> i32 = "bm_cb_wait";
+    fn bm_cb_status(cb: u64) -> i32 = "bm_cb_status";
+
+    // Device capabilities
+    fn bm_device_supports_family(device: u64, family: u32) -> i32 = "bm_device_supports_family";
+    fn bm_device_argument_buffer_tier(device: u64) -> u32 = "bm_device_argument_buffer_tier";
+    fn bm_device_max_buffer_length(device: u64) -> u64 = "bm_device_max_buffer_length";
+    fn bm_device_current_allocated_size(device: u64) -> u64 = "bm_device_current_allocated_size";
+    fn bm_device_supports_residency_sets(device: u64) -> i32 = "bm_device_supports_residency_sets";
+
+    // Buffers
+    fn bm_device_new_buffer_mode(device: u64, length: u64, storage: u32, mut out_buffer: u64) -> i32 = "bm_device_new_buffer_mode";
+    fn bm_device_new_buffer_no_copy(device: u64, ptr: u64, length: u64, storage: u32, mut out_buffer: u64) -> i32 = "bm_device_new_buffer_no_copy";
+    fn bm_buffer_storage_mode(buffer: u64) -> u32 = "bm_buffer_storage_mode";
+    fn bm_buffer_contents_ptr(buffer: u64) -> u64 = "bm_buffer_contents_ptr";
+
+    // Compile options
+    fn bm_compile_options_new() -> u64 = "bm_compile_options_new";
+    fn bm_compile_options_set_fast_math(options: u64, enabled: i32) = "bm_compile_options_set_fast_math";
+    fn bm_compile_options_set_language_version(options: u64, version: u32) -> i32 = "bm_compile_options_set_language_version";
+    fn bm_device_new_library_with_options(device: u64, source: [u8], options: u64, mut out_library: u64) -> i32 = "bm_device_new_library_with_options";
+    fn bm_pipeline_thread_execution_width(pipeline: u64) -> u64 = "bm_pipeline_thread_execution_width";
+
+    // Heaps
+    fn bm_device_new_heap_mode(device: u64, size: u64, storage: u32, mut out_heap: u64) -> i32 = "bm_device_new_heap_mode";
+
+    // Textures and events
+    fn bm_device_new_texture_2d_mode(device: u64, width: u64, height: u64, format: u32, storage: u32, mut out_texture: u64) -> i32 = "bm_device_new_texture_2d_mode";
+    fn bm_texture_storage_mode(texture: u64) -> u32 = "bm_texture_storage_mode";
+    fn bm_device_new_event(device: u64, mut out_event: u64) -> i32 = "bm_device_new_event";
+    fn bm_cb_encode_signal_event(cb: u64, event: u64, value: u64) -> i32 = "bm_cb_encode_signal_event";
+    fn bm_cb_encode_wait_event(cb: u64, event: u64, value: u64) -> i32 = "bm_cb_encode_wait_event";
+
+    // Compute encoder resource usage and dispatch
+    fn bm_encoder_dispatch_threads(
+        encoder: u64,
+        gx: u64,
+        gy: u64,
+        gz: u64,
+        tx: u64,
+        ty: u64,
+        tz: u64,
+    ) -> i32 = "bm_encoder_dispatch_threads";
+    fn bm_encoder_set_threadgroup_memory_length(encoder: u64, index: u64, length: u64) -> i32 = "bm_encoder_set_threadgroup_memory_length";
+    fn bm_encoder_use_buffer(encoder: u64, buffer: u64, usage: u32) -> i32 = "bm_encoder_use_buffer";
+    fn bm_encoder_use_texture(encoder: u64, texture: u64, usage: u32) -> i32 = "bm_encoder_use_texture";
+    fn bm_encoder_use_heap(encoder: u64, heap: u64) -> i32 = "bm_encoder_use_heap";
+
+    // Blit encoder
+    fn bm_cb_new_blit_encoder(cb: u64, mut out_blit: u64) -> i32 = "bm_cb_new_blit_encoder";
+    fn bm_blit_fill_buffer(blit: u64, buffer: u64, offset: u64, length: u64, value: u8) -> i32 = "bm_blit_fill_buffer";
+    fn bm_blit_copy_buffer(blit: u64, src: u64, src_offset: u64, dst: u64, dst_offset: u64, length: u64) -> i32 = "bm_blit_copy_buffer";
+    fn bm_blit_copy_buffer_to_texture(
+        blit: u64,
+        buffer: u64,
+        buffer_offset: u64,
+        bytes_per_row: u64,
+        bytes_per_image: u64,
+        texture: u64,
+        width: u64,
+        height: u64,
+    ) -> i32 = "bm_blit_copy_buffer_to_texture";
+    fn bm_blit_copy_texture_to_buffer(
+        blit: u64,
+        texture: u64,
+        buffer: u64,
+        buffer_offset: u64,
+        bytes_per_row: u64,
+        bytes_per_image: u64,
+        width: u64,
+        height: u64,
+    ) -> i32 = "bm_blit_copy_texture_to_buffer";
+    fn bm_blit_end(blit: u64) -> i32 = "bm_blit_end";
+
+    // Argument encoders
+    fn bm_device_new_argument_encoder(device: u64, entries: [u8], mut out_encoder: u64) -> i32 = "bm_device_new_argument_encoder";
+    fn bm_argument_encoder_encoded_length(encoder: u64) -> u64 = "bm_argument_encoder_encoded_length";
+    fn bm_argument_encoder_alignment(encoder: u64) -> u64 = "bm_argument_encoder_alignment";
+    fn bm_argument_encoder_set_argument_buffer(encoder: u64, buffer: u64, offset: u64) -> i32 = "bm_argument_encoder_set_argument_buffer";
+    fn bm_argument_encoder_set_buffer(encoder: u64, index: u64, buffer: u64, offset: u64) -> i32 = "bm_argument_encoder_set_buffer";
+    fn bm_argument_encoder_set_texture(encoder: u64, index: u64, texture: u64) -> i32 = "bm_argument_encoder_set_texture";
+    fn bm_argument_encoder_set_sampler(encoder: u64, index: u64, sampler: u64) -> i32 = "bm_argument_encoder_set_sampler";
+    fn bm_encoder_set_argument_buffer(encoder: u64, buffer: u64, offset: u64, index: u64) -> i32 = "bm_encoder_set_argument_buffer";
+
+    // Residency sets
+    fn bm_device_new_residency_set(device: u64, mut out_set: u64) -> i32 = "bm_device_new_residency_set";
+    fn bm_residency_set_add_buffer(set: u64, buffer: u64) -> i32 = "bm_residency_set_add_buffer";
+    fn bm_residency_set_commit(set: u64) -> i32 = "bm_residency_set_commit";
+    fn bm_residency_set_request(set: u64) -> i32 = "bm_residency_set_request";
+    fn bm_residency_set_end(set: u64) -> i32 = "bm_residency_set_end";
+    fn bm_residency_set_allocation_count(set: u64) -> u64 = "bm_residency_set_allocation_count";
+    fn bm_queue_add_residency_set(queue: u64, set: u64) -> i32 = "bm_queue_add_residency_set";
+    fn bm_queue_remove_residency_set(queue: u64, set: u64) -> i32 = "bm_queue_remove_residency_set";
+
+    // Queue, command buffer variants, completion and capture
+    fn bm_queue_new_command_buffer_unretained(queue: u64, mut out_cb: u64) -> i32 = "bm_queue_new_command_buffer_unretained";
+    fn bm_queue_new_command_buffer_with_descriptor(queue: u64, retained: i32, mut out_cb: u64) -> i32 = "bm_queue_new_command_buffer_with_descriptor";
+    fn bm_cb_wait_until_scheduled(cb: u64) -> i32 = "bm_cb_wait_until_scheduled";
+    fn bm_cb_add_completed_counter(cb: u64, counter_addr: u64) -> i32 = "bm_cb_add_completed_counter";
+    fn bm_capture_supported() -> i32 = "bm_capture_supported";
+    fn bm_device_start_capture(device: u64, path: [u8]) -> i32 = "bm_device_start_capture";
+    fn bm_stop_capture() -> i32 = "bm_stop_capture";
+
+    fn bm_release(handle: u64) = "bm_release";
+}
+
+/// Copies this thread's last shim error message (UTF-8, not NUL-terminated) into `buf` and
+/// returns its full length. Always succeeds, even with an empty buffer.
+@export("blood_metal_last_error")
+pub fn blood_metal_last_error(mut buf: [u8]) -> u64 {
+    provide { Shim } {
+        Shim.bm_last_error(mut buf)
+    }
+}
+
+/// Returns the system default `MTLDevice` handle in `out`.
+@export("blood_metal_device_default")
+pub fn blood_metal_device_default(mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_system_default(mut out)
+    }
+}
+
+/// Writes the UTF-8 device name into `buf` and returns its full length.
+@export("blood_metal_device_name")
+pub fn blood_metal_device_name(dev: u64, mut buf: [u8]) -> u64 {
+    provide { Shim } {
+        Shim.bm_device_name(dev, mut buf)
+    }
+}
+
+@export("blood_metal_device_has_unified_memory")
+pub fn blood_metal_device_has_unified_memory(dev: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_has_unified_memory(dev)
+    }
+}
+
+@export("blood_metal_device_recommended_working_set")
+pub fn blood_metal_device_recommended_working_set(dev: u64) -> u64 {
+    provide { Shim } {
+        Shim.bm_device_recommended_working_set(dev)
+    }
+}
+
+/// Allocates a shared-storage `MTLBuffer` of `len` bytes; writes its handle to `out`.
+@export("blood_metal_device_new_buffer")
+pub fn blood_metal_device_new_buffer(dev: u64, len: u64, mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_buffer(dev, len, mut out)
+    }
+}
+
+@export("blood_metal_device_new_queue")
+pub fn blood_metal_device_new_queue(dev: u64, mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_queue(dev, mut out)
+    }
+}
+
+/// Compiles MSL `src` at runtime; writes the `MTLLibrary` handle to `out`.
+@export("blood_metal_device_new_library_source")
+pub fn blood_metal_device_new_library_source(dev: u64, src: [u8], mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_library(dev, src, mut out)
+    }
+}
+
+@export("blood_metal_library_new_function")
+pub fn blood_metal_library_new_function(lib: u64, name: [u8], mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_library_new_function(lib, name, mut out)
+    }
+}
+
+@export("blood_metal_device_new_pipeline")
+pub fn blood_metal_device_new_pipeline(dev: u64, f: u64, mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_pipeline(dev, f, mut out)
+    }
+}
+
+@export("blood_metal_pipeline_max_threads")
+pub fn blood_metal_pipeline_max_threads(pipe: u64) -> u64 {
+    provide { Shim } {
+        Shim.bm_pipeline_max_threads(pipe)
+    }
+}
+
+@export("blood_metal_buffer_length")
+pub fn blood_metal_buffer_length(buf: u64) -> u64 {
+    provide { Shim } {
+        Shim.bm_buffer_length(buf)
+    }
+}
+
+@export("blood_metal_buffer_write")
+pub fn blood_metal_buffer_write(buf: u64, offset: u64, src: [u8]) -> i32 {
+    provide { Shim } {
+        Shim.bm_buffer_write(buf, offset, src)
+    }
+}
+
+@export("blood_metal_buffer_read")
+pub fn blood_metal_buffer_read(buf: u64, offset: u64, mut dst: [u8]) -> i32 {
+    provide { Shim } {
+        Shim.bm_buffer_read(buf, offset, mut dst)
+    }
+}
+
+/// Writes `count` f32 elements starting at element offset `elem_offset`.
+@export("blood_metal_buffer_write_f32")
+pub fn blood_metal_buffer_write_f32(buf: u64, elem_offset: u64, src: [f32]) -> i32 {
+    provide { Shim } {
+        Shim.bm_buffer_write_f32(buf, elem_offset, src)
+    }
+}
+
+/// Reads `count` f32 elements starting at element offset `elem_offset`.
+@export("blood_metal_buffer_read_f32")
+pub fn blood_metal_buffer_read_f32(buf: u64, elem_offset: u64, mut dst: [f32]) -> i32 {
+    provide { Shim } {
+        Shim.bm_buffer_read_f32(buf, elem_offset, mut dst)
+    }
+}
+
+@export("blood_metal_queue_new_command_buffer")
+pub fn blood_metal_queue_new_command_buffer(queue: u64, mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_queue_new_command_buffer(queue, mut out)
+    }
+}
+
+@export("blood_metal_cb_new_compute_encoder")
+pub fn blood_metal_cb_new_compute_encoder(cb: u64, mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_cb_new_compute_encoder(cb, mut out)
+    }
+}
+
+@export("blood_metal_encoder_set_pipeline")
+pub fn blood_metal_encoder_set_pipeline(enc: u64, pipe: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_set_pipeline(enc, pipe)
+    }
+}
+
+@export("blood_metal_encoder_set_buffer")
+pub fn blood_metal_encoder_set_buffer(enc: u64, index: u64, buf: u64, offset: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_set_buffer(enc, index, buf, offset)
+    }
+}
+
+/// Binds `src` as inline bytes at buffer `index` (shim copies up to 4 KiB inline).
+@export("blood_metal_encoder_set_bytes")
+pub fn blood_metal_encoder_set_bytes(enc: u64, index: u64, src: [u8]) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_set_bytes(enc, index, src)
+    }
+}
+
+@export("blood_metal_encoder_dispatch")
+pub fn blood_metal_encoder_dispatch(
+    enc: u64,
+    gx: u64,
+    gy: u64,
+    gz: u64,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_dispatch(enc, gx, gy, gz, tx, ty, tz)
+    }
+}
+
+@export("blood_metal_encoder_end")
+pub fn blood_metal_encoder_end(enc: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_end(enc)
+    }
+}
+
+@export("blood_metal_cb_commit")
+pub fn blood_metal_cb_commit(cb: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_cb_commit(cb)
+    }
+}
+
+/// Waits until the command buffer completes; non-zero on error (message via last_error).
+@export("blood_metal_cb_wait")
+pub fn blood_metal_cb_wait(cb: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_cb_wait(cb)
+    }
+}
+
+/// MTLCommandBufferStatus: 0 NotEnqueued, 1 Enqueued, 2 Committed, 3 Scheduled, 4 Completed,
+/// 5 Error, other Unknown.
+@export("blood_metal_cb_status")
+pub fn blood_metal_cb_status(cb: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_cb_status(cb)
+    }
+}
+
+/// Releases any handle returned by this library. Safe to call with 0 (no-op).
+@export("blood_metal_release")
+pub fn blood_metal_release(handle: u64) {
+    provide { Shim } {
+        Shim.bm_release(handle)
+    }
+}
+
+// --- Device capabilities ---------------------------------------------------------------------
+
+/// `family`: 0..10 Apple1..Apple11, 11 Mac2, 12..14 Common1..Common3, 15 Metal3, 16 Metal4.
+@export("blood_metal_device_supports_family")
+pub fn blood_metal_device_supports_family(dev: u64, family: u32) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_supports_family(dev, family)
+    }
+}
+
+/// 0 = Tier1, 1 = Tier2.
+@export("blood_metal_device_argument_buffer_tier")
+pub fn blood_metal_device_argument_buffer_tier(dev: u64) -> u32 {
+    provide { Shim } {
+        Shim.bm_device_argument_buffer_tier(dev)
+    }
+}
+
+@export("blood_metal_device_max_buffer_length")
+pub fn blood_metal_device_max_buffer_length(dev: u64) -> u64 {
+    provide { Shim } {
+        Shim.bm_device_max_buffer_length(dev)
+    }
+}
+
+@export("blood_metal_device_current_allocated_size")
+pub fn blood_metal_device_current_allocated_size(dev: u64) -> u64 {
+    provide { Shim } {
+        Shim.bm_device_current_allocated_size(dev)
+    }
+}
+
+@export("blood_metal_device_supports_residency_sets")
+pub fn blood_metal_device_supports_residency_sets(dev: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_supports_residency_sets(dev)
+    }
+}
+
+// --- Buffers ---------------------------------------------------------------------------------
+
+/// `storage`: 0 = shared, 1 = private.
+@export("blood_metal_device_new_buffer_mode")
+pub fn blood_metal_device_new_buffer_mode(dev: u64, len: u64, storage: u32, mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_buffer_mode(dev, len, storage, mut out)
+    }
+}
+
+/// Wraps caller-owned page-aligned host memory (no copy); the host keeps `addr` alive.
+@export("blood_metal_device_new_buffer_no_copy")
+pub fn blood_metal_device_new_buffer_no_copy(
+    dev: u64,
+    addr: u64,
+    len: u64,
+    storage: u32,
+    mut out: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_buffer_no_copy(dev, addr, len, storage, mut out)
+    }
+}
+
+@export("blood_metal_buffer_storage_mode")
+pub fn blood_metal_buffer_storage_mode(buf: u64) -> u32 {
+    provide { Shim } {
+        Shim.bm_buffer_storage_mode(buf)
+    }
+}
+
+/// CPU-visible contents address of a shared buffer; 0 for private buffers.
+@export("blood_metal_buffer_contents_ptr")
+pub fn blood_metal_buffer_contents_ptr(buf: u64) -> u64 {
+    provide { Shim } {
+        Shim.bm_buffer_contents_ptr(buf)
+    }
+}
+
+// --- Compile options -------------------------------------------------------------------------
+
+@export("blood_metal_compile_options_new")
+pub fn blood_metal_compile_options_new() -> u64 {
+    provide { Shim } {
+        Shim.bm_compile_options_new()
+    }
+}
+
+@export("blood_metal_compile_options_set_fast_math")
+pub fn blood_metal_compile_options_set_fast_math(opts: u64, enabled: i32) {
+    provide { Shim } {
+        Shim.bm_compile_options_set_fast_math(opts, enabled)
+    }
+}
+
+/// `version`: 0=3.0, 1=3.1, 2=3.2, 3=4.0, 4=4.1.
+@export("blood_metal_compile_options_set_language_version")
+pub fn blood_metal_compile_options_set_language_version(opts: u64, version: u32) -> i32 {
+    provide { Shim } {
+        Shim.bm_compile_options_set_language_version(opts, version)
+    }
+}
+
+@export("blood_metal_device_new_library_with_options")
+pub fn blood_metal_device_new_library_with_options(
+    dev: u64,
+    src: [u8],
+    opts: u64,
+    mut out: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_library_with_options(dev, src, opts, mut out)
+    }
+}
+
+@export("blood_metal_pipeline_thread_execution_width")
+pub fn blood_metal_pipeline_thread_execution_width(pipe: u64) -> u64 {
+    provide { Shim } {
+        Shim.bm_pipeline_thread_execution_width(pipe)
+    }
+}
+
+// --- Heaps -----------------------------------------------------------------------------------
+
+/// `storage`: 0 = shared, 1 = private.
+@export("blood_metal_device_new_heap_mode")
+pub fn blood_metal_device_new_heap_mode(dev: u64, size: u64, storage: u32, mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_heap_mode(dev, size, storage, mut out)
+    }
+}
+
+// --- Textures and events ---------------------------------------------------------------------
+
+/// `format`: 0=RGBA8Unorm, 1=R32Float, 2=RGBA16Float, 3=RGBA32Float, 4=BGRA8Unorm, 5=R16Float,
+/// 6=RG16Float; `storage`: 0=shared, 1=private.
+@export("blood_metal_device_new_texture_2d_mode")
+pub fn blood_metal_device_new_texture_2d_mode(
+    dev: u64,
+    width: u64,
+    height: u64,
+    format: u32,
+    storage: u32,
+    mut out: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_texture_2d_mode(dev, width, height, format, storage, mut out)
+    }
+}
+
+@export("blood_metal_texture_storage_mode")
+pub fn blood_metal_texture_storage_mode(tex: u64) -> u32 {
+    provide { Shim } {
+        Shim.bm_texture_storage_mode(tex)
+    }
+}
+
+@export("blood_metal_device_new_event")
+pub fn blood_metal_device_new_event(dev: u64, mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_event(dev, mut out)
+    }
+}
+
+@export("blood_metal_cb_encode_signal")
+pub fn blood_metal_cb_encode_signal(cb: u64, event: u64, value: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_cb_encode_signal_event(cb, event, value)
+    }
+}
+
+@export("blood_metal_cb_encode_wait")
+pub fn blood_metal_cb_encode_wait(cb: u64, event: u64, value: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_cb_encode_wait_event(cb, event, value)
+    }
+}
+
+// --- Compute encoder resource usage and dispatch ---------------------------------------------
+
+@export("blood_metal_encoder_dispatch_threads")
+pub fn blood_metal_encoder_dispatch_threads(
+    enc: u64,
+    gx: u64,
+    gy: u64,
+    gz: u64,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_dispatch_threads(enc, gx, gy, gz, tx, ty, tz)
+    }
+}
+
+@export("blood_metal_encoder_set_threadgroup_memory_length")
+pub fn blood_metal_encoder_set_threadgroup_memory_length(enc: u64, index: u64, len: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_set_threadgroup_memory_length(enc, index, len)
+    }
+}
+
+/// `usage` is a bitmask: 1=read, 2=write, 4=sample.
+@export("blood_metal_encoder_use_buffer")
+pub fn blood_metal_encoder_use_buffer(enc: u64, buf: u64, usage: u32) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_use_buffer(enc, buf, usage)
+    }
+}
+
+/// `usage` is a bitmask: 1=read, 2=write, 4=sample.
+@export("blood_metal_encoder_use_texture")
+pub fn blood_metal_encoder_use_texture(enc: u64, tex: u64, usage: u32) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_use_texture(enc, tex, usage)
+    }
+}
+
+@export("blood_metal_encoder_use_heap")
+pub fn blood_metal_encoder_use_heap(enc: u64, heap: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_use_heap(enc, heap)
+    }
+}
+
+// --- Blit encoder ----------------------------------------------------------------------------
+
+@export("blood_metal_cb_new_blit_encoder")
+pub fn blood_metal_cb_new_blit_encoder(cb: u64, mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_cb_new_blit_encoder(cb, mut out)
+    }
+}
+
+@export("blood_metal_blit_fill_buffer")
+pub fn blood_metal_blit_fill_buffer(blit: u64, buf: u64, offset: u64, len: u64, value: u8) -> i32 {
+    provide { Shim } {
+        Shim.bm_blit_fill_buffer(blit, buf, offset, len, value)
+    }
+}
+
+@export("blood_metal_blit_copy_buffer")
+pub fn blood_metal_blit_copy_buffer(
+    blit: u64,
+    src: u64,
+    src_offset: u64,
+    dst: u64,
+    dst_offset: u64,
+    len: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_blit_copy_buffer(blit, src, src_offset, dst, dst_offset, len)
+    }
+}
+
+@export("blood_metal_blit_copy_buffer_to_texture")
+pub fn blood_metal_blit_copy_buffer_to_texture(
+    blit: u64,
+    buf: u64,
+    buf_offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    tex: u64,
+    width: u64,
+    height: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_blit_copy_buffer_to_texture(
+            blit,
+            buf,
+            buf_offset,
+            bytes_per_row,
+            bytes_per_image,
+            tex,
+            width,
+            height,
+        )
+    }
+}
+
+@export("blood_metal_blit_copy_texture_to_buffer")
+pub fn blood_metal_blit_copy_texture_to_buffer(
+    blit: u64,
+    tex: u64,
+    buf: u64,
+    buf_offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    width: u64,
+    height: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_blit_copy_texture_to_buffer(
+            blit,
+            tex,
+            buf,
+            buf_offset,
+            bytes_per_row,
+            bytes_per_image,
+            width,
+            height,
+        )
+    }
+}
+
+@export("blood_metal_blit_end")
+pub fn blood_metal_blit_end(blit: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_blit_end(blit)
+    }
+}
+
+// --- Argument encoders -----------------------------------------------------------------------
+
+/// `entries` is a packed array of 20-byte descriptor entries (five little-endian u32 values):
+/// kind (0=pointer, 1=texture, 2=sampler), access (0=read, 1=read_write, 2=write), index,
+/// array_length (0 or 1 = non-array), texture_type (0=2D).
+@export("blood_metal_device_new_argument_encoder")
+pub fn blood_metal_device_new_argument_encoder(dev: u64, entries: [u8], mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_argument_encoder(dev, entries, mut out)
+    }
+}
+
+@export("blood_metal_argument_encoder_encoded_length")
+pub fn blood_metal_argument_encoder_encoded_length(enc: u64) -> u64 {
+    provide { Shim } {
+        Shim.bm_argument_encoder_encoded_length(enc)
+    }
+}
+
+@export("blood_metal_argument_encoder_alignment")
+pub fn blood_metal_argument_encoder_alignment(enc: u64) -> u64 {
+    provide { Shim } {
+        Shim.bm_argument_encoder_alignment(enc)
+    }
+}
+
+@export("blood_metal_argument_encoder_set_argument_buffer")
+pub fn blood_metal_argument_encoder_set_argument_buffer(enc: u64, buf: u64, offset: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_argument_encoder_set_argument_buffer(enc, buf, offset)
+    }
+}
+
+@export("blood_metal_argument_encoder_set_buffer")
+pub fn blood_metal_argument_encoder_set_buffer(
+    enc: u64,
+    index: u64,
+    buf: u64,
+    offset: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_argument_encoder_set_buffer(enc, index, buf, offset)
+    }
+}
+
+@export("blood_metal_argument_encoder_set_texture")
+pub fn blood_metal_argument_encoder_set_texture(enc: u64, index: u64, tex: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_argument_encoder_set_texture(enc, index, tex)
+    }
+}
+
+@export("blood_metal_argument_encoder_set_sampler")
+pub fn blood_metal_argument_encoder_set_sampler(enc: u64, index: u64, sampler: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_argument_encoder_set_sampler(enc, index, sampler)
+    }
+}
+
+@export("blood_metal_encoder_set_argument_buffer")
+pub fn blood_metal_encoder_set_argument_buffer(
+    enc: u64,
+    buf: u64,
+    offset: u64,
+    index: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_set_argument_buffer(enc, buf, offset, index)
+    }
+}
+
+// --- Residency sets --------------------------------------------------------------------------
+
+@export("blood_metal_device_new_residency_set")
+pub fn blood_metal_device_new_residency_set(dev: u64, mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_new_residency_set(dev, mut out)
+    }
+}
+
+@export("blood_metal_residency_set_add_buffer")
+pub fn blood_metal_residency_set_add_buffer(set: u64, buf: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_residency_set_add_buffer(set, buf)
+    }
+}
+
+@export("blood_metal_residency_set_commit")
+pub fn blood_metal_residency_set_commit(set: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_residency_set_commit(set)
+    }
+}
+
+@export("blood_metal_residency_set_request")
+pub fn blood_metal_residency_set_request(set: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_residency_set_request(set)
+    }
+}
+
+@export("blood_metal_residency_set_end")
+pub fn blood_metal_residency_set_end(set: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_residency_set_end(set)
+    }
+}
+
+@export("blood_metal_residency_set_allocation_count")
+pub fn blood_metal_residency_set_allocation_count(set: u64) -> u64 {
+    provide { Shim } {
+        Shim.bm_residency_set_allocation_count(set)
+    }
+}
+
+@export("blood_metal_queue_add_residency_set")
+pub fn blood_metal_queue_add_residency_set(queue: u64, set: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_queue_add_residency_set(queue, set)
+    }
+}
+
+@export("blood_metal_queue_remove_residency_set")
+pub fn blood_metal_queue_remove_residency_set(queue: u64, set: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_queue_remove_residency_set(queue, set)
+    }
+}
+
+// --- Queue, command buffer variants, completion and capture ----------------------------------
+
+@export("blood_metal_queue_new_command_buffer_unretained")
+pub fn blood_metal_queue_new_command_buffer_unretained(queue: u64, mut out: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_queue_new_command_buffer_unretained(queue, mut out)
+    }
+}
+
+@export("blood_metal_queue_new_command_buffer_with_descriptor")
+pub fn blood_metal_queue_new_command_buffer_with_descriptor(
+    queue: u64,
+    retained: i32,
+    mut out: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_queue_new_command_buffer_with_descriptor(queue, retained, mut out)
+    }
+}
+
+@export("blood_metal_cb_wait_until_scheduled")
+pub fn blood_metal_cb_wait_until_scheduled(cb: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_cb_wait_until_scheduled(cb)
+    }
+}
+
+/// Increments the little-endian u64 at `counter_addr` when the command buffer completes.
+@export("blood_metal_cb_add_completed_counter")
+pub fn blood_metal_cb_add_completed_counter(cb: u64, counter_addr: u64) -> i32 {
+    provide { Shim } {
+        Shim.bm_cb_add_completed_counter(cb, counter_addr)
+    }
+}
+
+@export("blood_metal_capture_supported")
+pub fn blood_metal_capture_supported() -> i32 {
+    provide { Shim } {
+        Shim.bm_capture_supported()
+    }
+}
+
+@export("blood_metal_device_start_capture")
+pub fn blood_metal_device_start_capture(dev: u64, path: [u8]) -> i32 {
+    provide { Shim } {
+        Shim.bm_device_start_capture(dev, path)
+    }
+}
+
+@export("blood_metal_stop_capture")
+pub fn blood_metal_stop_capture() -> i32 {
+    provide { Shim } {
+        Shim.bm_stop_capture()
+    }
+}

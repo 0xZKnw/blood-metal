@@ -1,0 +1,1260 @@
+/// `metal`: typed Apple Metal compute wrappers for Blood (device, buffers, runtime-compiled
+/// shader libraries, compute pipelines, command buffers, compute encoders, dispatch).
+namespace metal
+
+/// A Metal failure. `message` is the shim's last error for this thread.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str,
+}
+
+@derive(Eq, Show, Copy)
+pub enum Status {
+    NotEnqueued,
+    Enqueued,
+    Committed,
+    Scheduled,
+    Completed,
+    Error,
+    Unknown,
+}
+
+const NAME_BUF_BYTES: u64 = 256
+const ERROR_BUF_BYTES: u64 = 1024
+
+priv fn take_error() -> Error needs { MetalSys } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(ERROR_BUF_BYTES)
+    let dst: [u8] = raw.slice_mut(0, ERROR_BUF_BYTES)
+    let n: u64 = MetalSys.bm_last_error(mut dst)
+    let m: u64 = if n > ERROR_BUF_BYTES { ERROR_BUF_BYTES } else { n }
+    let msg: str = if m == 0 {
+        "Metal call failed"
+    } else {
+        std.text.from_utf8_slice(dst[0..m]) ?? "Metal call failed"
+    }
+    Error { message: msg }
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// A system Metal device (`MTLCreateSystemDefaultDevice`).
+pub struct Device {
+    handle: u64,
+}
+
+/// A shared-storage `MTLBuffer` (unified memory on Apple Silicon).
+pub struct Buffer {
+    handle: u64,
+}
+
+/// A command queue for one device.
+pub struct Queue {
+    handle: u64,
+}
+
+/// A compiled `MTLLibrary`.
+pub struct Library {
+    handle: u64,
+}
+
+/// A `MTLFunction` from a library.
+pub struct Function {
+    handle: u64,
+}
+
+/// A compiled compute pipeline state.
+pub struct Pipeline {
+    handle: u64,
+}
+
+/// A `MTLCommandBuffer`.
+pub struct CommandBuffer {
+    handle: u64,
+}
+
+/// A `MTLComputeCommandEncoder`.
+pub struct Encoder {
+    handle: u64,
+}
+
+pub fn Device.system_default() -> Device needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_system_default(mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Device { handle }
+}
+
+pub fn Device.name(d: Device) -> str needs { MetalSys } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(NAME_BUF_BYTES)
+    let dst: [u8] = raw.slice_mut(0, NAME_BUF_BYTES)
+    let n: u64 = MetalSys.bm_device_name(d.handle, mut dst)
+    let m: u64 = if n > NAME_BUF_BYTES { NAME_BUF_BYTES } else { n }
+    std.text.from_utf8_slice(dst[0..m]) ?? ""
+}
+
+pub fn Device.has_unified_memory(d: Device) -> bool needs { MetalSys } {
+    MetalSys.bm_device_has_unified_memory(d.handle) == 1
+}
+
+/// Recommended maximum working set in bytes.
+pub fn Device.recommended_working_set(d: Device) -> u64 needs { MetalSys } {
+    MetalSys.bm_device_recommended_working_set(d.handle)
+}
+
+pub fn Device.new_buffer(d: Device, length: u64) -> Buffer needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_buffer(d.handle, length, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Buffer { handle }
+}
+
+pub fn Device.new_queue(d: Device) -> Queue needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_queue(d.handle, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Queue { handle }
+}
+
+/// Compiles Metal Shading Language source at runtime.
+pub fn Device.new_library(d: Device, source: str) -> Library needs { MetalSys } fails { Error } {
+    let bytes: Vec<u8> = str_bytes(source)
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_library(d.handle, bytes, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Library { handle }
+}
+
+pub fn Device.new_pipeline(d: Device, f: Function) -> Pipeline needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_pipeline(d.handle, f.handle, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Pipeline { handle }
+}
+
+pub fn Device.close(move d: Device) needs { MetalSys } {
+    MetalSys.bm_release(d.handle)
+}
+
+pub fn Buffer.length(b: Buffer) -> u64 needs { MetalSys } {
+    MetalSys.bm_buffer_length(b.handle)
+}
+
+pub fn Buffer.write(b: Buffer, offset: u64, data: [u8]) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_buffer_write(b.handle, offset, data)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Buffer.read(b: Buffer, offset: u64, mut dst: [u8]) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_buffer_read(b.handle, offset, mut dst)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Buffer.write_f32(b: Buffer, elem_offset: u64, data: [f32]) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_buffer_write_f32(b.handle, elem_offset, data)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Buffer.read_f32(b: Buffer, elem_offset: u64, mut dst: [f32]) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_buffer_read_f32(b.handle, elem_offset, mut dst)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Buffer.close(move b: Buffer) needs { MetalSys } {
+    MetalSys.bm_release(b.handle)
+}
+
+pub fn Library.new_function(lib: Library, name: str) -> Function needs { MetalSys } fails { Error } {
+    let bytes: Vec<u8> = str_bytes(name)
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_library_new_function(lib.handle, bytes, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Function { handle }
+}
+
+pub fn Library.close(move lib: Library) needs { MetalSys } {
+    MetalSys.bm_release(lib.handle)
+}
+
+pub fn Function.close(move f: Function) needs { MetalSys } {
+    MetalSys.bm_release(f.handle)
+}
+
+/// Maximum threads per threadgroup supported by this pipeline.
+pub fn Pipeline.max_threads(p: Pipeline) -> u64 needs { MetalSys } {
+    MetalSys.bm_pipeline_max_threads(p.handle)
+}
+
+pub fn Pipeline.close(move p: Pipeline) needs { MetalSys } {
+    MetalSys.bm_release(p.handle)
+}
+
+pub fn Queue.new_command_buffer(q: Queue) -> CommandBuffer needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_queue_new_command_buffer(q.handle, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    CommandBuffer { handle }
+}
+
+pub fn Queue.close(move q: Queue) needs { MetalSys } {
+    MetalSys.bm_release(q.handle)
+}
+
+pub fn CommandBuffer.compute_encoder(cb: CommandBuffer) -> Encoder needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_cb_new_compute_encoder(cb.handle, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Encoder { handle }
+}
+
+pub fn CommandBuffer.commit(cb: CommandBuffer) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_cb_commit(cb.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+/// Waits until the command buffer completes; fails with the Metal error if it did not complete.
+pub fn CommandBuffer.wait(cb: CommandBuffer) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_cb_wait(cb.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn CommandBuffer.status(cb: CommandBuffer) -> Status needs { MetalSys } {
+    match MetalSys.bm_cb_status(cb.handle) {
+        0 => Status.NotEnqueued,
+        1 => Status.Enqueued,
+        2 => Status.Committed,
+        3 => Status.Scheduled,
+        4 => Status.Completed,
+        5 => Status.Error,
+        _ => Status.Unknown,
+    }
+}
+
+/// GPU execution time Metal reports for a completed command buffer, in nanoseconds (0 if unavailable).
+pub fn CommandBuffer.gpu_time_ns(cb: CommandBuffer) -> u64 needs { MetalSys } {
+    MetalSys.bm_cb_gpu_time_ns(cb.handle)
+}
+
+pub fn CommandBuffer.error_message(cb: CommandBuffer) -> str needs { MetalSys } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(ERROR_BUF_BYTES)
+    let dst: [u8] = raw.slice_mut(0, ERROR_BUF_BYTES)
+    let n: u64 = MetalSys.bm_cb_error(cb.handle, mut dst)
+    let m: u64 = if n > ERROR_BUF_BYTES { ERROR_BUF_BYTES } else { n }
+    if m == 0 {
+        ""
+    } else {
+        std.text.from_utf8_slice(dst[0..m]) ?? ""
+    }
+}
+
+pub fn CommandBuffer.close(move cb: CommandBuffer) needs { MetalSys } {
+    MetalSys.bm_release(cb.handle)
+}
+
+pub fn Encoder.set_pipeline(enc: Encoder, p: Pipeline) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_set_pipeline(enc.handle, p.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.set_buffer(enc: Encoder, index: u64, b: Buffer, offset: u64) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_set_buffer(enc.handle, index, b.handle, offset)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.set_bytes(enc: Encoder, index: u64, data: [u8]) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_set_bytes(enc.handle, index, data)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.dispatch(
+    enc: Encoder,
+    gx: u64,
+    gy: u64,
+    gz: u64,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_dispatch(enc.handle, gx, gy, gz, tx, ty, tz)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.end(enc: Encoder) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_end(enc.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.close(move enc: Encoder) needs { MetalSys } {
+    MetalSys.bm_release(enc.handle)
+}
+
+// --- Precompiled libraries ------------------------------------------------------------------
+
+/// Loads a precompiled `.metallib` from disk.
+pub fn Device.new_library_from_file(d: Device, path: str) -> Library needs { MetalSys } fails { Error } {
+    let bytes: Vec<u8> = str_bytes(path)
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_library_from_file(d.handle, bytes, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Library { handle }
+}
+
+/// Loads a precompiled `.metallib` from memory.
+pub fn Device.new_library_from_bytes(d: Device, data: [u8]) -> Library needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_library_from_bytes(d.handle, data, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Library { handle }
+}
+
+// --- Heaps ----------------------------------------------------------------------------------
+
+/// A shared-storage `MTLHeap`: allocate buffers from one sub-allocated pool.
+pub struct Heap {
+    handle: u64,
+}
+
+pub fn Device.new_heap(d: Device, size: u64) -> Heap needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_heap(d.handle, size, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Heap { handle }
+}
+
+pub fn Heap.size(h: Heap) -> u64 needs { MetalSys } {
+    MetalSys.bm_heap_size(h.handle)
+}
+
+pub fn Heap.used_size(h: Heap) -> u64 needs { MetalSys } {
+    MetalSys.bm_heap_used_size(h.handle)
+}
+
+pub fn Heap.max_available_size(h: Heap) -> u64 needs { MetalSys } {
+    MetalSys.bm_heap_max_available_size(h.handle)
+}
+
+pub fn Heap.new_buffer(h: Heap, length: u64) -> Buffer needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_heap_new_buffer(h.handle, length, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Buffer { handle }
+}
+
+pub fn Heap.close(move h: Heap) needs { MetalSys } {
+    MetalSys.bm_release(h.handle)
+}
+
+// --- Textures & samplers --------------------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+pub enum TextureFormat {
+    Rgba8Unorm,
+    R32Float,
+    Rgba16Float,
+    Rgba32Float,
+    Bgra8Unorm,
+    R16Float,
+    Rg16Float,
+}
+
+priv fn texture_format_code(f: TextureFormat) -> u32 {
+    match f {
+        .Rgba8Unorm => 0u32,
+        .R32Float => 1u32,
+        .Rgba16Float => 2u32,
+        .Rgba32Float => 3u32,
+        .Bgra8Unorm => 4u32,
+        .R16Float => 5u32,
+        .Rg16Float => 6u32,
+    }
+}
+
+/// Shared-storage 2D `MTLTexture` with CPU upload/readback.
+pub struct Texture {
+    handle: u64,
+}
+
+pub fn Device.new_texture(d: Device, width: u64, height: u64, format: TextureFormat) -> Texture needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_texture_2d(d.handle, width, height, texture_format_code(format), mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Texture { handle }
+}
+
+pub fn Texture.width(t: Texture) -> u64 needs { MetalSys } {
+    MetalSys.bm_texture_width(t.handle)
+}
+
+pub fn Texture.height(t: Texture) -> u64 needs { MetalSys } {
+    MetalSys.bm_texture_height(t.handle)
+}
+
+pub fn Texture.byte_size(t: Texture) -> u64 needs { MetalSys } {
+    MetalSys.bm_texture_byte_size(t.handle)
+}
+
+pub fn Texture.write(t: Texture, data: [u8]) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_texture_replace_bytes(t.handle, data)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Texture.read(t: Texture, mut dst: [u8]) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_texture_read_bytes(t.handle, mut dst)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Texture.close(move t: Texture) needs { MetalSys } {
+    MetalSys.bm_release(t.handle)
+}
+
+pub fn Encoder.set_texture(enc: Encoder, index: u64, t: Texture) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_set_texture(enc.handle, index, t.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum Filter {
+    Nearest,
+    Linear,
+}
+
+@derive(Eq, Show, Copy)
+pub enum AddressMode {
+    ClampToEdge,
+    Repeat,
+    MirrorRepeat,
+}
+
+pub struct Sampler {
+    handle: u64,
+}
+
+priv fn filter_code(f: Filter) -> u32 {
+    match f {
+        .Nearest => 0u32,
+        .Linear => 1u32,
+    }
+}
+
+priv fn address_code(a: AddressMode) -> u32 {
+    match a {
+        .ClampToEdge => 0u32,
+        .Repeat => 1u32,
+        .MirrorRepeat => 2u32,
+    }
+}
+
+pub fn Device.new_sampler(d: Device, filter: Filter, address: AddressMode) -> Sampler needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_sampler(d.handle, filter_code(filter), address_code(address), mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Sampler { handle }
+}
+
+pub fn Encoder.set_sampler(enc: Encoder, index: u64, s: Sampler) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_set_sampler(enc.handle, index, s.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Sampler.close(move s: Sampler) needs { MetalSys } {
+    MetalSys.bm_release(s.handle)
+}
+
+// --- Shared events --------------------------------------------------------------------------
+
+/// An `MTLSharedEvent` for CPU/GPU and cross-command-buffer synchronization.
+pub struct SharedEvent {
+    handle: u64,
+}
+
+pub fn Device.new_shared_event(d: Device) -> SharedEvent needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_shared_event(d.handle, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    SharedEvent { handle }
+}
+
+pub fn SharedEvent.signaled_value(e: SharedEvent) -> u64 needs { MetalSys } {
+    MetalSys.bm_shared_event_signaled_value(e.handle)
+}
+
+pub fn SharedEvent.set_signaled_value(e: SharedEvent, value: u64) needs { MetalSys } {
+    MetalSys.bm_shared_event_set_signaled_value(e.handle, value)
+}
+
+/// Blocks until the event reaches `value` or the timeout elapses.
+pub fn SharedEvent.wait_until(e: SharedEvent, value: u64, timeout_ms: u64) -> bool needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_shared_event_wait_until(e.handle, value, timeout_ms)
+    if rc != 0 {
+        fail take_error()
+    }
+    true
+}
+
+pub fn SharedEvent.close(move e: SharedEvent) needs { MetalSys } {
+    MetalSys.bm_release(e.handle)
+}
+
+pub fn CommandBuffer.encode_signal_event(cb: CommandBuffer, e: SharedEvent, value: u64) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_cb_encode_signal_event(cb.handle, e.handle, value)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn CommandBuffer.encode_wait_event(cb: CommandBuffer, e: SharedEvent, value: u64) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_cb_encode_wait_event(cb.handle, e.handle, value)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+
+// --- Trellis Metal parity additions ---------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+pub enum StorageMode {
+    Shared,
+    Private,
+}
+
+priv fn storage_mode_code(mode: StorageMode) -> u32 {
+    match mode {
+        .Shared => 0u32,
+        .Private => 1u32,
+    }
+}
+
+pub fn Device.new_buffer_with_storage(d: Device, length: u64, mode: StorageMode) -> Buffer needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_buffer_mode(d.handle, length, storage_mode_code(mode), mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Buffer { handle }
+}
+
+/// Wraps caller-owned page-aligned host memory without copying. The host must keep `address` alive
+/// while the buffer exists; prefer `new_buffer_with_storage` unless integrating external memory.
+pub fn Device.new_buffer_no_copy(d: Device, address: u64, length: u64, mode: StorageMode) -> Buffer needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_buffer_no_copy(d.handle, address, length, storage_mode_code(mode), mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Buffer { handle }
+}
+
+pub fn Buffer.storage_mode(b: Buffer) -> StorageMode needs { MetalSys } {
+    if MetalSys.bm_buffer_storage_mode(b.handle) == 1u32 { StorageMode.Private } else { StorageMode.Shared }
+}
+
+/// Raw host address of a shared buffer's contents (`0` for private buffers). For interop only.
+pub fn Buffer.contents_address(b: Buffer) -> u64 needs { MetalSys } {
+    MetalSys.bm_buffer_contents_ptr(b.handle)
+}
+
+@derive(Eq, Show, Copy)
+pub enum GpuFamily {
+    Apple1,
+    Apple2,
+    Apple3,
+    Apple4,
+    Apple5,
+    Apple6,
+    Apple7,
+    Apple8,
+    Apple9,
+    Apple10,
+    Apple11,
+    Mac2,
+    Common1,
+    Common2,
+    Common3,
+    Metal3,
+    Metal4,
+}
+
+priv fn gpu_family_code(f: GpuFamily) -> u32 {
+    match f {
+        .Apple1 => 0u32,
+        .Apple2 => 1u32,
+        .Apple3 => 2u32,
+        .Apple4 => 3u32,
+        .Apple5 => 4u32,
+        .Apple6 => 5u32,
+        .Apple7 => 6u32,
+        .Apple8 => 7u32,
+        .Apple9 => 8u32,
+        .Apple10 => 9u32,
+        .Apple11 => 10u32,
+        .Mac2 => 11u32,
+        .Common1 => 12u32,
+        .Common2 => 13u32,
+        .Common3 => 14u32,
+        .Metal3 => 15u32,
+        .Metal4 => 16u32,
+    }
+}
+
+pub fn Device.supports_family(d: Device, f: GpuFamily) -> bool needs { MetalSys } {
+    MetalSys.bm_device_supports_family(d.handle, gpu_family_code(f)) == 1
+}
+
+/// `0` = Tier1, `1` = Tier2.
+pub fn Device.argument_buffer_tier(d: Device) -> u32 needs { MetalSys } {
+    MetalSys.bm_device_argument_buffer_tier(d.handle)
+}
+
+pub fn Device.max_buffer_length(d: Device) -> u64 needs { MetalSys } {
+    MetalSys.bm_device_max_buffer_length(d.handle)
+}
+
+pub fn Device.current_allocated_size(d: Device) -> u64 needs { MetalSys } {
+    MetalSys.bm_device_current_allocated_size(d.handle)
+}
+
+pub fn Device.supports_residency_sets(d: Device) -> bool needs { MetalSys } {
+    MetalSys.bm_device_supports_residency_sets(d.handle) == 1
+}
+
+@derive(Eq, Show, Copy)
+pub enum LanguageVersion {
+    V3_0,
+    V3_1,
+    V3_2,
+    V4_0,
+    V4_1,
+}
+
+priv fn language_version_code(v: LanguageVersion) -> u32 {
+    match v {
+        .V3_0 => 0u32,
+        .V3_1 => 1u32,
+        .V3_2 => 2u32,
+        .V4_0 => 3u32,
+        .V4_1 => 4u32,
+    }
+}
+
+/// Compile options for `newLibraryWithSource` (fast-math toggle, MSL language version).
+pub struct CompileOptions {
+    handle: u64,
+}
+
+pub fn CompileOptions.new() -> CompileOptions needs { MetalSys } {
+    CompileOptions { handle: MetalSys.bm_compile_options_new() }
+}
+
+pub fn CompileOptions.set_fast_math(o: CompileOptions, enabled: bool) needs { MetalSys } {
+    MetalSys.bm_compile_options_set_fast_math(o.handle, if enabled { 1 } else { 0 })
+}
+
+pub fn CompileOptions.set_language_version(o: CompileOptions, version: LanguageVersion) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_compile_options_set_language_version(o.handle, language_version_code(version))
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn CompileOptions.close(move o: CompileOptions) needs { MetalSys } {
+    MetalSys.bm_release(o.handle)
+}
+
+pub fn Device.new_library_with_options(d: Device, source: str, options: CompileOptions) -> Library needs { MetalSys } fails { Error } {
+    let bytes: Vec<u8> = str_bytes(source)
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_library_with_options(d.handle, bytes, options.handle, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Library { handle }
+}
+
+pub fn Pipeline.thread_execution_width(p: Pipeline) -> u64 needs { MetalSys } {
+    MetalSys.bm_pipeline_thread_execution_width(p.handle)
+}
+
+pub fn Device.new_heap_with_storage(d: Device, size: u64, mode: StorageMode) -> Heap needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_heap_mode(d.handle, size, storage_mode_code(mode), mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Heap { handle }
+}
+
+pub fn Device.new_texture_with_storage(d: Device, width: u64, height: u64, format: TextureFormat, mode: StorageMode) -> Texture needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_texture_2d_mode(d.handle, width, height, texture_format_code(format), storage_mode_code(mode), mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Texture { handle }
+}
+
+pub fn Texture.storage_mode(t: Texture) -> StorageMode needs { MetalSys } {
+    if MetalSys.bm_texture_storage_mode(t.handle) == 1u32 { StorageMode.Private } else { StorageMode.Shared }
+}
+
+/// An `MTLEvent` for GPU-side signal/wait synchronization across command buffers/queues.
+pub struct Event {
+    handle: u64,
+}
+
+pub fn Device.new_event(d: Device) -> Event needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_event(d.handle, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Event { handle }
+}
+
+pub fn Event.close(move e: Event) needs { MetalSys } {
+    MetalSys.bm_release(e.handle)
+}
+
+pub fn CommandBuffer.encode_signal(cb: CommandBuffer, e: Event, value: u64) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_cb_encode_signal_event(cb.handle, e.handle, value)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn CommandBuffer.encode_wait(cb: CommandBuffer, e: Event, value: u64) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_cb_encode_wait_event(cb.handle, e.handle, value)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum ResourceUsage {
+    Read,
+    Write,
+    ReadWrite,
+    Sample,
+}
+
+priv fn resource_usage_code(u: ResourceUsage) -> u32 {
+    match u {
+        .Read => 1u32,
+        .Write => 2u32,
+        .ReadWrite => 3u32,
+        .Sample => 4u32,
+    }
+}
+
+pub fn Encoder.dispatch_threads(enc: Encoder, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_dispatch_threads(enc.handle, gx, gy, gz, tx, ty, tz)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.set_threadgroup_memory_length(enc: Encoder, index: u64, length: u64) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_set_threadgroup_memory_length(enc.handle, index, length)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.use_buffer(enc: Encoder, b: Buffer, usage: ResourceUsage) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_use_buffer(enc.handle, b.handle, resource_usage_code(usage))
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.use_texture(enc: Encoder, t: Texture, usage: ResourceUsage) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_use_texture(enc.handle, t.handle, resource_usage_code(usage))
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.use_heap(enc: Encoder, h: Heap) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_use_heap(enc.handle, h.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.set_argument_buffer(enc: Encoder, b: Buffer, offset: u64, index: u64) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_set_argument_buffer(enc.handle, b.handle, offset, index)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+/// A blit encoder: fill and copy buffers, copy buffer <-> texture.
+pub struct Blit {
+    handle: u64,
+}
+
+pub fn CommandBuffer.blit_encoder(cb: CommandBuffer) -> Blit needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_cb_new_blit_encoder(cb.handle, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Blit { handle }
+}
+
+pub fn Blit.fill_buffer(b: Blit, buffer: Buffer, offset: u64, length: u64, value: u8) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_blit_fill_buffer(b.handle, buffer.handle, offset, length, value)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Blit.copy_buffer(b: Blit, src: Buffer, src_offset: u64, dst: Buffer, dst_offset: u64, length: u64) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_blit_copy_buffer(b.handle, src.handle, src_offset, dst.handle, dst_offset, length)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Blit.copy_buffer_to_texture(
+    b: Blit,
+    buffer: Buffer,
+    buffer_offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    texture: Texture,
+    width: u64,
+    height: u64,
+) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_blit_copy_buffer_to_texture(
+        b.handle,
+        buffer.handle,
+        buffer_offset,
+        bytes_per_row,
+        bytes_per_image,
+        texture.handle,
+        width,
+        height,
+    )
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Blit.copy_texture_to_buffer(
+    b: Blit,
+    texture: Texture,
+    buffer: Buffer,
+    buffer_offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    width: u64,
+    height: u64,
+) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_blit_copy_texture_to_buffer(
+        b.handle,
+        texture.handle,
+        buffer.handle,
+        buffer_offset,
+        bytes_per_row,
+        bytes_per_image,
+        width,
+        height,
+    )
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Blit.end(b: Blit) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_blit_end(b.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Blit.close(move b: Blit) needs { MetalSys } {
+    MetalSys.bm_release(b.handle)
+}
+
+@derive(Eq, Show, Copy)
+pub enum ArgumentKind {
+    BufferPointer,
+    Texture,
+    Sampler,
+}
+
+@derive(Eq, Show, Copy)
+pub enum BindingAccess {
+    ReadOnly,
+    ReadWrite,
+    WriteOnly,
+}
+
+@derive(Eq, Show, Copy)
+pub struct ArgumentDescriptor {
+    pub kind: ArgumentKind,
+    pub access: BindingAccess,
+    pub index: u32,
+    pub array_length: u32,
+    pub texture_type: u32,
+}
+
+priv fn argument_descriptor_bytes(descs: [ArgumentDescriptor]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(descs.len() * 20)
+    for d in descs {
+        let kind: u32 = match d.kind {
+            .BufferPointer => 0u32,
+            .Texture => 1u32,
+            .Sampler => 2u32,
+        }
+        let access: u32 = match d.access {
+            .ReadOnly => 0u32,
+            .ReadWrite => 1u32,
+            .WriteOnly => 2u32,
+        }
+        out.push_u32_le(kind)
+        out.push_u32_le(access)
+        out.push_u32_le(d.index)
+        out.push_u32_le(d.array_length)
+        out.push_u32_le(d.texture_type)
+    }
+    out
+}
+
+/// An `MTLArgumentEncoder` built from explicit descriptors.
+pub struct ArgumentEncoder {
+    handle: u64,
+}
+
+pub fn Device.new_argument_encoder(d: Device, descriptors: [ArgumentDescriptor]) -> ArgumentEncoder needs { MetalSys } fails { Error } {
+    let entries: Vec<u8> = argument_descriptor_bytes(descriptors)
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_argument_encoder(d.handle, entries, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    ArgumentEncoder { handle }
+}
+
+pub fn ArgumentEncoder.encoded_length(e: ArgumentEncoder) -> u64 needs { MetalSys } {
+    MetalSys.bm_argument_encoder_encoded_length(e.handle)
+}
+
+pub fn ArgumentEncoder.alignment(e: ArgumentEncoder) -> u64 needs { MetalSys } {
+    MetalSys.bm_argument_encoder_alignment(e.handle)
+}
+
+/// Tells the encoder where to write the encoded argument buffer (must precede `set_buffer` calls).
+pub fn ArgumentEncoder.set_argument_buffer(e: ArgumentEncoder, b: Buffer, offset: u64) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_argument_encoder_set_argument_buffer(e.handle, b.handle, offset)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn ArgumentEncoder.set_buffer(e: ArgumentEncoder, index: u64, b: Buffer, offset: u64) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_argument_encoder_set_buffer(e.handle, index, b.handle, offset)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn ArgumentEncoder.set_texture(e: ArgumentEncoder, index: u64, t: Texture) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_argument_encoder_set_texture(e.handle, index, t.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn ArgumentEncoder.set_sampler(e: ArgumentEncoder, index: u64, s: Sampler) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_argument_encoder_set_sampler(e.handle, index, s.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn ArgumentEncoder.close(move e: ArgumentEncoder) needs { MetalSys } {
+    MetalSys.bm_release(e.handle)
+}
+
+/// An `MTLResidencySet` for keeping weights resident.
+pub struct ResidencySet {
+    handle: u64,
+}
+
+pub fn Device.new_residency_set(d: Device) -> ResidencySet needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_device_new_residency_set(d.handle, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    ResidencySet { handle }
+}
+
+pub fn ResidencySet.add_buffer(s: ResidencySet, b: Buffer) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_residency_set_add_buffer(s.handle, b.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn ResidencySet.commit(s: ResidencySet) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_residency_set_commit(s.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn ResidencySet.request_residency(s: ResidencySet) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_residency_set_request(s.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn ResidencySet.end_residency(s: ResidencySet) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_residency_set_end(s.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn ResidencySet.allocation_count(s: ResidencySet) -> u64 needs { MetalSys } {
+    MetalSys.bm_residency_set_allocation_count(s.handle)
+}
+
+pub fn ResidencySet.close(move s: ResidencySet) needs { MetalSys } {
+    MetalSys.bm_release(s.handle)
+}
+
+pub fn Queue.add_residency_set(q: Queue, s: ResidencySet) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_queue_add_residency_set(q.handle, s.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Queue.remove_residency_set(q: Queue, s: ResidencySet) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_queue_remove_residency_set(q.handle, s.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Queue.new_command_buffer_unretained(q: Queue) -> CommandBuffer needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_queue_new_command_buffer_unretained(q.handle, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    CommandBuffer { handle }
+}
+
+pub fn Queue.new_command_buffer_with_descriptor(q: Queue, retained: bool) -> CommandBuffer needs { MetalSys } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_queue_new_command_buffer_with_descriptor(q.handle, if retained { 1 } else { 0 }, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    CommandBuffer { handle }
+}
+
+pub fn CommandBuffer.wait_until_scheduled(cb: CommandBuffer) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_cb_wait_until_scheduled(cb.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+/// Adds a Metal completion handler that increments the first u64 of `counter` (a shared 8-byte
+/// buffer, initially zero) once the command buffer completes.
+pub fn CommandBuffer.add_completed_counter(cb: CommandBuffer, counter: Buffer) needs { MetalSys } fails { Error } {
+    let addr: u64 = MetalSys.bm_buffer_contents_ptr(counter.handle)
+    if addr == 0 {
+        fail Error { message: "completion counter buffer has no CPU-visible contents" }
+    }
+    let rc: i32 = MetalSys.bm_cb_add_completed_counter(cb.handle, addr)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+/// Whether GPU trace capture to a document is supported in this process.
+pub fn capture_supported() -> bool needs { MetalSys } {
+    MetalSys.bm_capture_supported() == 1
+}
+
+/// Starts a GPU trace capture for `d` to `path` (`.gputrace` document).
+pub fn start_capture(d: Device, path: str) needs { MetalSys } fails { Error } {
+    let bytes: Vec<u8> = str_bytes(path)
+    let rc: i32 = MetalSys.bm_device_start_capture(d.handle, bytes)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn stop_capture() needs { MetalSys } {
+    let _ = MetalSys.bm_stop_capture()
+}
+
+// --- Profiling: labels, debug groups, signposts, kernel timing -----------------------------
+
+pub fn Queue.set_label(q: Queue, label: str) needs { MetalSys } fails { Error } {
+    let b: Vec<u8> = str_bytes(label)
+    let rc: i32 = MetalSys.bm_queue_set_label(q.handle, b)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn CommandBuffer.set_label(cb: CommandBuffer, label: str) needs { MetalSys } fails { Error } {
+    let b: Vec<u8> = str_bytes(label)
+    let rc: i32 = MetalSys.bm_cb_set_label(cb.handle, b)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn CommandBuffer.push_debug_group(cb: CommandBuffer, label: str) needs { MetalSys } fails { Error } {
+    let b: Vec<u8> = str_bytes(label)
+    let rc: i32 = MetalSys.bm_cb_push_debug_group(cb.handle, b)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn CommandBuffer.pop_debug_group(cb: CommandBuffer) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_cb_pop_debug_group(cb.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+/// GPU kernel execution span reported by Metal (`kernelEndTime - kernelStartTime`) in ns (0 if unavailable).
+pub fn CommandBuffer.kernel_time_ns(cb: CommandBuffer) -> u64 needs { MetalSys } {
+    MetalSys.bm_cb_kernel_time_ns(cb.handle)
+}
+
+pub fn Encoder.set_label(enc: Encoder, label: str) needs { MetalSys } fails { Error } {
+    let b: Vec<u8> = str_bytes(label)
+    let rc: i32 = MetalSys.bm_encoder_set_label(enc.handle, b)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.insert_debug_signpost(enc: Encoder, label: str) needs { MetalSys } fails { Error } {
+    let b: Vec<u8> = str_bytes(label)
+    let rc: i32 = MetalSys.bm_encoder_insert_debug_signpost(enc.handle, b)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.push_debug_group(enc: Encoder, label: str) needs { MetalSys } fails { Error } {
+    let b: Vec<u8> = str_bytes(label)
+    let rc: i32 = MetalSys.bm_encoder_push_debug_group(enc.handle, b)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.pop_debug_group(enc: Encoder) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_pop_debug_group(enc.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Blit.set_label(b: Blit, label: str) needs { MetalSys } fails { Error } {
+    let bytes: Vec<u8> = str_bytes(label)
+    let rc: i32 = MetalSys.bm_encoder_set_label(b.handle, bytes)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Blit.insert_debug_signpost(b: Blit, label: str) needs { MetalSys } fails { Error } {
+    let bytes: Vec<u8> = str_bytes(label)
+    let rc: i32 = MetalSys.bm_encoder_insert_debug_signpost(b.handle, bytes)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Blit.push_debug_group(b: Blit, label: str) needs { MetalSys } fails { Error } {
+    let bytes: Vec<u8> = str_bytes(label)
+    let rc: i32 = MetalSys.bm_encoder_push_debug_group(b.handle, bytes)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Blit.pop_debug_group(b: Blit) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_pop_debug_group(b.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}

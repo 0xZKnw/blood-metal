@@ -1,0 +1,9 @@
+/// Roofline probe: read/copy bandwidth, f32 FMA peak and launch/encoding overhead on Apple M5.
+/// Build from repo root: `blood build perfprobe.main --release -o roofline_bench`
+Package {
+    name: "roofline"
+    src: "."
+    entry: "perfprobe.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "metal", allow_ffi: true }]
+}

@@ -1,0 +1,9 @@
+/// Benchmark: f32 GEMV vs Q4_G32 quantized GEMV on Apple Metal (M5).
+/// Build from repo root: `blood build gemv.main --release -o gemv_bench`
+Package {
+    name: "gemv_example"
+    src: "."
+    entry: "gemv.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "metal", allow_ffi: true }]
+}
