@@ -57,9 +57,9 @@ Use `dispatch_2d(pipe, width, height)` for independent pixels. For kernels that 
 - **Device**: system default, name, unified memory, working set; `supports_family` (Apple1–11, Mac2, Common1–3, Metal3/4), `argument_buffer_tier`, `max_buffer_length`, `current_allocated_size`, `supports_residency_sets`
 - **Buffers**: shared and private storage, no-copy host-memory wrapper, `contents_address()` (0 for private), checked `[u8]`, `[u16]` and `[f32]` transfers
 - **Heaps**: shared or private `MTLHeap`, sub-allocated buffers, size/used/max-available queries
-- **Shaders / pipelines**: runtime MSL source with default options or **`CompileOptions`** (`set_fast_math(false)`, `LanguageVersion.V3_0..V4_1` incl. MSL 4.0/4.1); precompiled `.metallib` from file or bytes; `thread_execution_width()` + `max_threads()`
-- **Pipeline reuse**: optional per-library `PipelineCache`. Each lookup returns an independently owned pipeline. Reuse an existing pipeline handle in tight loops.
-- **Command encoding**: compute encoders, automatic 1D/2D or explicit 3D dispatch, `set_buffers` with byte offsets, `set_bytes` / `set_u32s` / `set_u64s`, dynamic threadgroup memory, resource usage, textures, samplers and argument buffers
+- **Shaders / pipelines**: runtime MSL source with default options or **`CompileOptions`** (`set_fast_math(false)`, `LanguageVersion.V3_0..V4_1` incl. MSL 4.0/4.1); precompiled `.metallib` from file or bytes; indexed function constants (`Bool`/`Uint`/`Int`/`Float`) compiled explicitly with `Device.new_pipeline`; `thread_execution_width()` + `max_threads()`
+- **Pipeline reuse**: optional per-library `PipelineCache` for ordinary functions by name. Each lookup returns an independently owned pipeline; specialized functions bypass this name-only cache. Reuse an existing pipeline handle in tight loops.
+- **Command encoding**: compute encoders, automatic 1D/2D or explicit 3D dispatch, compute memory barriers for buffer/texture scope between dispatches, `set_buffers` with byte offsets, `set_bytes` / `set_u32s` / `set_u64s`, dynamic threadgroup memory, resource usage, textures, samplers and argument buffers
 - **Blit encoder**: `fill_buffer`, `copy_buffer`, `copy_buffer_to_texture`, `copy_texture_to_buffer`, `end`
 - **Argument buffers**: typed `ArgumentDescriptor` (`BufferPointer`/`Texture`/`Sampler`), `ArgumentEncoder` (`encoded_length`, `alignment`, `set_argument_buffer`, `set_buffer`, `set_texture`, `set_sampler`)
 - **Residency sets**: create, add buffers, commit, request/end residency, allocation count, queue add/remove

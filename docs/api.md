@@ -221,6 +221,26 @@ pub enum ResourceUsage {
 }
 
 @derive(Eq, Show, Copy)
+pub enum BarrierScope {
+    Buffers,
+    Textures,
+    BuffersAndTextures,
+}
+
+@derive(Copy)
+pub enum FunctionConstantValue {
+    Bool(bool),
+    Uint(u32),
+    Int(i32),
+    Float(f32),
+}
+
+pub struct FunctionConstant {
+    pub index: u32,
+    pub value: FunctionConstantValue,
+}
+
+@derive(Eq, Show, Copy)
 pub enum ArgumentKind {
     BufferPointer,
     Texture,
@@ -261,6 +281,14 @@ pub struct ArgumentDescriptor {
   versions require macOS 26 or newer (`set_language_version` fails otherwise).
 - `ResourceUsage` maps to `MTLResourceUsage` bits: `Read` = read, `Write` = write, `ReadWrite` =
   read + write, `Sample` = sample.
+- `BarrierScope` maps to `MTLBarrierScope` bits for `Encoder.memory_barrier`: `Buffers` = 1
+  (buffer writes), `Textures` = 2 (texture writes), `BuffersAndTextures` = 3 (both).
+- `FunctionConstantValue` is one scalar value for an indexed `[[function_constant(n)]]`:
+  `Bool(bool)` -> `MTLDataTypeBool`, `Uint(u32)` -> `MTLDataTypeUInt`, `Int(i32)` ->
+  `MTLDataTypeInt`, `Float(f32)` -> `MTLDataTypeFloat`. `FunctionConstant.index` is the Metal
+  constant index (not a buffer slot). The wrapper serializes each constant to a 16-byte
+  little-endian record `[index: u32, type: u32, value: u64]` (`type` 0/1/2/3 = bool/uint/int/float;
+  the value occupies the low 32 bits, with upper 32 bits zero). Indices must be unique.
 - `ArgumentDescriptor` attributes are serialized by the wrapper into a contiguous byte array of
   20-byte records: five little-endian `u32`s in declaration order (`kind`, `access`, `index`,
   `array_length`, `texture_type`). Private codes: `kind` 0/1/2 =
@@ -457,12 +485,36 @@ pub fn Queue.close(move q: Queue) needs { MetalSys }
 
 ```blood
 pub fn Library.new_function(lib: Library, name: str) -> Function needs { MetalSys } fails { Error }
+pub fn Library.new_function_with_constants(lib: Library, name: str, constants: [FunctionConstant]) -> Function needs { MetalSys } fails { Error }
 pub fn Library.close(move lib: Library) needs { MetalSys }
 pub fn Function.close(move f: Function) needs { MetalSys }
 ```
 
 - `new_function`: looks up a kernel by name (`newFunctionWithName:`). Empty name/invalid UTF-8
   fails; a missing function fails with `"Metal function not found in library"`.
+- `new_function_with_constants`: compiles one kernel specialized with indexed scalar function
+  constants (`newFunctionWithName:constantValues:error:`), covering bool, uint, int and float.
+  The shader declares namespace-scope constants such as
+  `constant bool NEGATE [[function_constant(0)]];` and the caller passes
+  `FunctionConstant { index: 0, value: .Bool(true) }` (and similarly `.Uint`, `.Int`, `.Float`).
+  Missing function names fail with `"Metal function not found in library"`. Malformed records
+  fail before Metal: non-16-byte-multiple records (`"function constant records must be 16
+  bytes each"`), duplicate indices (`"duplicate function constant index"`), unknown type codes
+  (`"unknown function constant type code"`), bool values other than 0/1 (`"bool function
+  constant value must be 0 or 1"`), and values above 32 bits (`"function constant value must
+  fit in 32 bits"`).
+  The shim then checks every supplied index and type against the function's Metal reflection
+  (`MTLFunction.functionConstantsDictionary`) **before applying any value**: indices must be
+  `< 65536` (`"function constant index must be < 65536"`; extreme `u32` indices are rejected
+  without reaching a Metal assertion), declared by the kernel (`"unknown function constant
+  index"`), and match the supported scalar type and the supplied variant (`"function constant
+  type mismatch"`; unsupported declared types fail with `"unsupported function constant type"`).
+  Validation covers the whole input before `MTLFunctionConstantValues` is populated, so an
+  unknown index is never silently ignored. Optional constants (`required == false`, e.g.
+  guarded in MSL with `is_function_constant_defined`) may be omitted or supplied and are
+  validated/applied the same way. An empty `constants` slice is valid for ordinary lookup
+  through the same path. Build each specialized function's pipeline explicitly with
+  `Device.new_pipeline`; see `PipelineCache` below for cache semantics.
 
 ## PipelineCache
 
@@ -480,14 +532,24 @@ Closing the cache releases its entries; previously returned handles stay valid.
 No global state, file writes or cross-library sharing. For repeated dispatches of
 the same kernel, keep the returned pipeline outside the loop.
 
+**Specialized functions are not part of the name-only cache.** `PipelineCache` has no
+constants API and never sees `Library.new_function_with_constants` calls. Construct
+specialized functions explicitly and compile each with `Device.new_pipeline`; that path
+does not read or insert cache entries, so `cache.count()` is unchanged and a cache hit for
+the bare function name remains the unspecialized pipeline.
+
 ## Pipeline
 
 ```blood
+pub fn Device.new_pipeline(d: Device, f: Function) -> Pipeline needs { MetalSys } fails { Error }
 pub fn Pipeline.max_threads(p: Pipeline) -> u64 needs { MetalSys }
 pub fn Pipeline.thread_execution_width(p: Pipeline) -> u64 needs { MetalSys }
 pub fn Pipeline.close(move p: Pipeline) needs { MetalSys }
 ```
 
+- `Device.new_pipeline`: creates an `MTLComputePipelineState` from any `Function`, including
+  functions returned by `Library.new_function_with_constants`. Specialized pipelines are
+  explicit objects (not cached by name); create them once and reuse the returned handle.
 - `max_threads`: `maxTotalThreadsPerThreadgroup` for this pipeline (e.g. 1024 on M5). Use it to
   choose a threadgroup size: the shim does **not** validate `tx * ty * tz` against this limit,
   so keep `tx * ty * tz <= pipe.max_threads()` yourself. `0` for an invalid handle.
@@ -585,7 +647,8 @@ pub fn CommandBuffer.add_completed_counter(cb: CommandBuffer, counter: Buffer) n
 2. Create one encoder: `let enc = cb.compute_encoder()?` or `let blit = cb.blit_encoder()?`
 3. For compute: `enc.set_pipeline(pipe)?`, bind buffers/textures/samplers/bytes or use
    `set_argument_buffer`, declare resources with `use_buffer`/`use_texture`/`use_heap`, set
-   threadgroup memory, then `enc.dispatch(...)?` or `enc.dispatch_threads(...)?`. For blit:
+   threadgroup memory, then `enc.dispatch(...)?` or `enc.dispatch_threads(...)?`. You can
+   insert `enc.memory_barrier(scope)?` between dependent dispatches. For blit:
    call `fill_buffer` / `copy_buffer` / `copy_buffer_to_texture` / `copy_texture_to_buffer`.
 4. End the encoder: `enc.end()?` or `blit.end()?` (must happen before commit)
 5. Optionally encode synchronization: `cb.encode_signal_event(ev, value)?` /
@@ -628,6 +691,7 @@ pub fn Encoder.dispatch_2d(enc: Encoder, p: Pipeline, width: u64, height: u64) n
 
 ```blood
 pub fn Encoder.set_pipeline(enc: Encoder, p: Pipeline) needs { MetalSys } fails { Error }
+pub fn Encoder.memory_barrier(enc: Encoder, scope: BarrierScope) needs { MetalSys } fails { Error }
 pub fn Encoder.set_buffer(enc: Encoder, index: u64, b: Buffer, offset: u64) needs { MetalSys } fails { Error }
 pub fn Encoder.set_bytes(enc: Encoder, index: u64, data: [u8]) needs { MetalSys } fails { Error }
 pub fn Encoder.dispatch(
@@ -653,6 +717,15 @@ pub fn Encoder.close(move enc: Encoder) needs { MetalSys }
 
 - `set_pipeline`: `setComputePipelineState:`. Invalid encoder/pipeline fails with
   `"invalid encoder or pipeline handle"`.
+- `memory_barrier(scope)`: encodes `memoryBarrierWithScope:` for a compute encoder, ordering
+  currently dispatched kernels before subsequent dispatches and making their side effects
+  visible for the selected `.Buffers`, `.Textures`, or `.BuffersAndTextures` scope.
+  The serial encoder returned by `compute_encoder` already orders dispatches.
+  A barrier is valid there and provides explicit ordering for dependent dispatches
+  on concurrent encoders. Invalid encoder
+  fails with `"invalid encoder handle"`; the shim rejects zero or unknown scope bits with
+  `"barrier scope must be buffers (1), textures (2), or both (3)"` (typed `BarrierScope`
+  cannot produce an invalid code). The call requires macOS 10.14+.
 - `set_buffer`: binds buffer `b` at argument-table `index` with byte `offset`
   (`setBuffer:offset:atIndex:`). Checks, in order: handles valid; `index < 31` (else
   `"buffer index must be < 31"`); `offset <= b.length()` (else `"buffer offset out of range"`).
@@ -1144,6 +1217,8 @@ pub fn Blit.pop_debug_group(b: Blit) needs { MetalSys } fails { Error }
 | Blit buffer range | `buffer_offset <= buffer.length()`, effective image bytes fit | `"blit source buffer range out of bounds"` (to texture), `"blit destination buffer range out of bounds"` (from texture) |
 | Argument descriptors | at least one 20-byte record, multiple of 20; Tier2 required | `"argument encoder requires at least one 20-byte descriptor entry"`, `"argument buffer tier 2 is required"` |
 | Compile options | 4.x language versions need macOS 26+; valid options handle | `"Metal 4.x language version requires macOS 26 or newer"`, `"invalid compile options handle"` |
+| Function constants | 16-byte records, unique `u32` index `< 65536`, type code 0..3, 32-bit value (bool 0/1), function present, index declared by function reflection, declared type supported and matching | `"function constant records must be 16 bytes each"`, `"duplicate function constant index"`, `"unknown function constant type code"`, `"bool function constant value must be 0 or 1"`, `"function constant value must fit in 32 bits"`, `"function constant index must be < 65536"`, `"unknown function constant index"`, `"unsupported function constant type"`, `"function constant type mismatch"`, `"Metal function not found in library"` |
+| Memory barrier scope | nonzero bitmask within buffers/textures (1, 2, or 3) | `"barrier scope must be buffers (1), textures (2), or both (3)"`, `"invalid encoder handle"` |
 | Completion counter | shared buffer of at least 8 bytes; first `u64` incremented | `"buffer access out of range"`, `"buffer storage is private; CPU access unavailable"` |
 | Capture path | nonempty valid UTF-8 path; process supports GPU trace document | `"bm_device_start_capture: empty path"`, `"capture path is not valid UTF-8"`, `"GPU trace capture is not supported in this process"` |
 | Residency sets | device/queue selectors available | `"residency sets are unavailable on this device"`, `"queue residency sets unavailable"` |
@@ -1174,7 +1249,8 @@ match substrings like `"out of range"` or `"private"` if you must test one (as
 | Device capabilities: `supports_family`, `argument_buffer_tier`, `max_buffer_length`, `current_allocated_size`, `supports_residency_sets` | Exposed |
 | Shared and private storage buffers, no-copy shared-host wrapping, byte + `u16` + `f32` read/write, range checks, `storage_mode`, `contents_address` | Exposed (private buffers reject CPU access; use blit) |
 | Per-library pipeline cache, batch binding, inline integer arrays, automatic 1D/2D grids | Exposed (`PipelineCache` is in memory only) |
-| Runtime MSL compilation from `str`, compile options (fast-math, MSL 3.0–4.1), functions, compute pipelines, `max_threads`, `thread_execution_width` | Exposed (MSL 4.x requires macOS 26+) |
+| Runtime MSL compilation from `str`, compile options (fast-math, MSL 3.0–4.1), functions, indexed scalar function constants (bool/uint/int/float), compute pipelines, `max_threads`, `thread_execution_width` | Exposed (MSL 4.x requires macOS 26+; specialized functions use explicit `Device.new_pipeline`, not `PipelineCache`) |
+| Compute memory barriers (`memoryBarrierWithScope:`) | Exposed for buffer, texture or combined scope |
 | Precompiled `.metallib` loading from file path or byte slice | Exposed (source cache not exposed) |
 | Command queue and command buffer variants (normal, unretained, descriptor), compute encoder, buffer/bytes binding, `dispatch` (threadgroups) and `dispatch_threads` (total threads), `set_threadgroup_memory_length`, resource usage (`use_buffer`/`use_texture`/`use_heap`), commit/wait/status/error, `wait_until_scheduled`, `gpu_time_ns` | Exposed (plus `gpu_time_ns` from `GPUStartTime`/`GPUEndTime`) |
 | Explicit `close(move resource)` ownership and typed `metal.Error` | Exposed |

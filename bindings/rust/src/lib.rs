@@ -73,6 +73,87 @@ pub const ARG_ACCESS_READ_ONLY: u32 = 0;
 pub const ARG_ACCESS_READ_WRITE: u32 = 1;
 pub const ARG_ACCESS_WRITE_ONLY: u32 = 2;
 
+/// Function constant type codes packed into the C ABI 16-byte records.
+pub const FUNCTION_CONSTANT_BOOL: u32 = 0;
+pub const FUNCTION_CONSTANT_UINT: u32 = 1;
+pub const FUNCTION_CONSTANT_INT: u32 = 2;
+pub const FUNCTION_CONSTANT_FLOAT: u32 = 3;
+
+/// Compute memory barrier scope for [`Encoder::memory_barrier`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarrierScope {
+    Buffers,
+    Textures,
+    BuffersAndTextures,
+}
+
+impl BarrierScope {
+    pub fn bits(self) -> u32 {
+        match self {
+            BarrierScope::Buffers => 1,
+            BarrierScope::Textures => 2,
+            BarrierScope::BuffersAndTextures => 3,
+        }
+    }
+}
+
+/// A scalar value for an indexed Metal function constant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FunctionConstantValue {
+    Bool(bool),
+    Uint(u32),
+    Int(i32),
+    Float(f32),
+}
+
+/// One indexed function constant for [`Library::new_function_with_constants`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FunctionConstant {
+    pub index: u32,
+    pub value: FunctionConstantValue,
+}
+
+impl FunctionConstant {
+    pub fn new(index: u32, value: FunctionConstantValue) -> Self {
+        Self { index, value }
+    }
+
+    pub fn boolean(index: u32, value: bool) -> Self {
+        Self::new(index, FunctionConstantValue::Bool(value))
+    }
+
+    pub fn uint(index: u32, value: u32) -> Self {
+        Self::new(index, FunctionConstantValue::Uint(value))
+    }
+
+    pub fn int(index: u32, value: i32) -> Self {
+        Self::new(index, FunctionConstantValue::Int(value))
+    }
+
+    pub fn float(index: u32, value: f32) -> Self {
+        Self::new(index, FunctionConstantValue::Float(value))
+    }
+
+    /// Little-endian 16-byte record consumed by the C ABI.
+    pub fn to_bytes(self) -> [u8; 16] {
+        let (kind, raw) = match self.value {
+            FunctionConstantValue::Bool(value) => {
+                (FUNCTION_CONSTANT_BOOL, if value { 1u64 } else { 0u64 })
+            }
+            FunctionConstantValue::Uint(value) => (FUNCTION_CONSTANT_UINT, value as u64),
+            FunctionConstantValue::Int(value) => (FUNCTION_CONSTANT_INT, (value as u32) as u64),
+            FunctionConstantValue::Float(value) => {
+                (FUNCTION_CONSTANT_FLOAT, value.to_bits() as u64)
+            }
+        };
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&self.index.to_le_bytes());
+        out[4..8].copy_from_slice(&kind.to_le_bytes());
+        out[8..16].copy_from_slice(&raw.to_le_bytes());
+        out
+    }
+}
+
 /// One 20-byte argument descriptor entry for `Device::new_argument_encoder`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArgumentDescriptor {
@@ -224,6 +305,15 @@ unsafe extern "C" {
         name_len: usize,
         out: *mut u64,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn blood_metal_library_new_function_with_constants(
+        lib: u64,
+        name: *const u8,
+        name_len: usize,
+        constants: *const u8,
+        constants_len: usize,
+        out: *mut u64,
+    ) -> i32;
     fn blood_metal_device_new_pipeline(dev: u64, func: u64, out: *mut u64) -> i32;
     fn blood_metal_library_new_pipeline_cache(lib: u64, out: *mut u64) -> i32;
     fn blood_metal_pipeline_cache_get(
@@ -252,6 +342,7 @@ unsafe extern "C" {
     fn blood_metal_queue_new_command_buffer(queue: u64, out: *mut u64) -> i32;
     fn blood_metal_cb_new_compute_encoder(cb: u64, out: *mut u64) -> i32;
     fn blood_metal_encoder_set_pipeline(enc: u64, pipe: u64) -> i32;
+    fn blood_metal_encoder_memory_barrier(enc: u64, scope: u32) -> i32;
     fn blood_metal_encoder_set_buffer(enc: u64, index: u64, buf: u64, offset: u64) -> i32;
     fn blood_metal_encoder_set_buffers(enc: u64, first: u64, pairs: *const u64, len: usize) -> i32;
     fn blood_metal_encoder_set_u32s(enc: u64, index: u64, src: *const u32, len: usize) -> i32;
@@ -724,6 +815,29 @@ impl Library {
         })
         .map(Function)
     }
+
+    pub fn new_function_with_constants(
+        &self,
+        name: &str,
+        constants: &[FunctionConstant],
+    ) -> Result<Function> {
+        let bytes = name.as_bytes();
+        let mut records = Vec::with_capacity(constants.len() * 16);
+        for constant in constants {
+            records.extend_from_slice(&constant.to_bytes());
+        }
+        new_handle(|out| unsafe {
+            blood_metal_library_new_function_with_constants(
+                self.0,
+                bytes.as_ptr(),
+                bytes.len(),
+                records.as_ptr(),
+                records.len(),
+                out,
+            )
+        })
+        .map(Function)
+    }
 }
 
 impl PipelineCache {
@@ -823,6 +937,10 @@ impl CommandBuffer {
 impl Encoder {
     pub fn set_pipeline(&self, pipeline: &Pipeline) -> Result<()> {
         check(unsafe { blood_metal_encoder_set_pipeline(self.0, pipeline.0) })
+    }
+
+    pub fn memory_barrier(&self, scope: BarrierScope) -> Result<()> {
+        check(unsafe { blood_metal_encoder_memory_barrier(self.0, scope.bits()) })
     }
 
     pub fn set_buffer(&self, index: u64, buffer: &Buffer, offset: u64) -> Result<()> {

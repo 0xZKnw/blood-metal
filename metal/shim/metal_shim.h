@@ -31,6 +31,18 @@ enum {
     BM_USAGE_SAMPLE = 4,
 };
 
+enum {
+    BM_FUNCTION_CONSTANT_BOOL = 0,
+    BM_FUNCTION_CONSTANT_UINT = 1,
+    BM_FUNCTION_CONSTANT_INT = 2,
+    BM_FUNCTION_CONSTANT_FLOAT = 3,
+};
+
+enum {
+    BM_BARRIER_BUFFERS = 1,
+    BM_BARRIER_TEXTURES = 2,
+};
+
 // Copies this thread's last error message (UTF-8) into `buf`, returns its full length.
 uint64_t bm_last_error(uint8_t *buf, size_t len);
 
@@ -61,6 +73,16 @@ int32_t bm_device_new_library_with_options(
 int32_t bm_device_new_library_from_file(uint64_t device, const uint8_t *path, size_t path_len, uint64_t *out_library);
 int32_t bm_device_new_library_from_bytes(uint64_t device, const uint8_t *data, size_t data_len, uint64_t *out_library);
 int32_t bm_library_new_function(uint64_t library, const uint8_t *name, size_t name_len, uint64_t *out_function);
+// Specializes a function with indexed scalar constants. `constants` contains little-endian
+// 16-byte records [index: u32, type: u32, value: u64] where type is a BM_FUNCTION_CONSTANT_*
+// code and value holds 32 value bits (0/1 for bool) with the upper 32 bits zero. Indices must
+// be unique, < 65536, and declared by the function's reflection; declared types must match.
+// All records are validated before any value is applied. Optional constants may be omitted.
+int32_t bm_library_new_function_with_constants(
+    uint64_t library,
+    const uint8_t *name, size_t name_len,
+    const uint8_t *constants, size_t constants_len,
+    uint64_t *out_function);
 int32_t bm_device_new_pipeline(uint64_t device, uint64_t function, uint64_t *out_pipeline);
 int32_t bm_library_new_pipeline_cache(uint64_t library, uint64_t *out_cache);
 int32_t bm_pipeline_cache_get(uint64_t cache, const uint8_t *name, size_t name_len, uint64_t *out_pipeline);
@@ -146,6 +168,8 @@ int32_t bm_queue_new_command_buffer_with_descriptor(uint64_t queue, int32_t reta
 int32_t bm_cb_new_compute_encoder(uint64_t cb, uint64_t *out_encoder);
 int32_t bm_cb_new_blit_encoder(uint64_t cb, uint64_t *out_blit);
 int32_t bm_encoder_set_pipeline(uint64_t encoder, uint64_t pipeline);
+// scope is one of BM_BARRIER_BUFFERS | BM_BARRIER_TEXTURES (nonzero, no other bits).
+int32_t bm_encoder_memory_barrier(uint64_t encoder, uint32_t scope);
 int32_t bm_encoder_set_buffer(uint64_t encoder, uint64_t index, uint64_t buffer, uint64_t offset);
 // Consecutive slots; pairs is [buffer0, byte_offset0, ...], count in uint64_t words.
 int32_t bm_encoder_set_buffers(uint64_t encoder, uint64_t first, const uint64_t *pairs, size_t count);

@@ -17,6 +17,7 @@ pub shareable extern service MetalSys {
     priv fn bm_device_new_library_from_file(device: u64, path: [u8], mut out_library: u64) -> i32 = "bm_device_new_library_from_file";
     priv fn bm_device_new_library_from_bytes(device: u64, data: [u8], mut out_library: u64) -> i32 = "bm_device_new_library_from_bytes";
     priv fn bm_library_new_function(library: u64, name: [u8], mut out_function: u64) -> i32 = "bm_library_new_function";
+    priv fn bm_library_new_function_with_constants(library: u64, name: [u8], constants: [u8], mut out_function: u64) -> i32 = "bm_library_new_function_with_constants";
     priv fn bm_device_new_pipeline(device: u64, function: u64, mut out_pipeline: u64) -> i32 = "bm_device_new_pipeline";
     priv fn bm_library_new_pipeline_cache(library: u64, mut out_cache: u64) -> i32 = "bm_library_new_pipeline_cache";
     priv fn bm_pipeline_cache_get(cache: u64, name: [u8], mut out_pipeline: u64) -> i32 = "bm_pipeline_cache_get";
@@ -58,6 +59,7 @@ pub shareable extern service MetalSys {
     priv fn bm_queue_new_command_buffer(queue: u64, mut out_cb: u64) -> i32 = "bm_queue_new_command_buffer";
     priv fn bm_cb_new_compute_encoder(cb: u64, mut out_encoder: u64) -> i32 = "bm_cb_new_compute_encoder";
     priv fn bm_encoder_set_pipeline(encoder: u64, pipeline: u64) -> i32 = "bm_encoder_set_pipeline";
+    priv fn bm_encoder_memory_barrier(encoder: u64, scope: u32) -> i32 = "bm_encoder_memory_barrier";
     priv fn bm_encoder_set_buffer(encoder: u64, index: u64, buffer: u64, offset: u64) -> i32 = "bm_encoder_set_buffer";
     priv fn bm_encoder_set_buffers(encoder: u64, first: u64, pairs: [u64]) -> i32 = "bm_encoder_set_buffers";
     priv fn bm_encoder_set_bytes(encoder: u64, index: u64, src: [u8]) -> i32 = "bm_encoder_set_bytes";

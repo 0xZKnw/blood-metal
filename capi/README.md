@@ -69,7 +69,22 @@ The generated header does not emit named constants; the numbers above match `met
 
 ## Parity API additions
 
-The 54 added exports cover the typed `metal` parity surface (81 `blood_metal_*` symbols total):
+The parity exports cover the typed `metal` surface:
+
+- **Function specialization**: `library_new_function_with_constants(lib, name_ptr, name_len,
+  constants_ptr, constants_len, out)` compiles a function with indexed scalar constants
+  (`newFunctionWithName:constantValues:error:`). `constants` is a packed array of 16-byte
+  little-endian records `[index: u32, type: u32, value: u64]`; type is `0`=bool, `1`=uint,
+  `2`=int, `3`=float and `value` holds the 32-bit payload in its low half (0/1 for bool) with
+  the upper 32 bits zero. Every record is validated against `MTLFunction` reflection
+  (`functionConstantsDictionary`) before any `MTLFunctionConstantValues` value is applied:
+  indices must be unique, `< 65536`, and declared by the function; declared types must be
+  supported scalar bool/uint/int/float and match the record type. Errors: malformed
+  record length/type/value, duplicate index, unknown/out-of-range index, unsupported or
+  mismatched type, non-UTF-8/empty name, or missing function (`BM_ERR_INVALID`/`BM_ERR_RANGE`/
+  `BM_ERR_API`). Optional constants may be omitted and are applied when supplied. Specialized
+  functions are compiled explicitly with `device_new_pipeline(f, ...)` and are **not** stored
+  in or read from `PipelineCache` (the cache remains name-only for ordinary functions).
 
 - **Device capabilities**: `device_supports_family(dev, family)` (`1`/`0`, or `-1` on invalid device;
   family codes `0..10` = Apple1..Apple11, `11` = Mac2, `12..14` = Common1..Common3, `15` =
@@ -87,6 +102,10 @@ The 54 added exports cover the typed `metal` parity surface (81 `blood_metal_*` 
   and counts. `encoder_set_u32s` / `encoder_set_u64s` take 1–1024 / 1–512 elements.
   `encoder_set_buffers(enc, first, pairs, pairs_len)` takes alternating `uint64_t`
   handles and byte offsets. `pairs_len` is the number of words, twice the slot count.
+- **Compute barriers**: `encoder_memory_barrier(enc, scope)` calls
+  `memoryBarrierWithScope:` to order two dispatches in one compute encoder. `scope` is a
+  nonzero bitmask: `1` = buffers, `2` = textures, `3` = both; other values return
+  `BM_ERR_RANGE`, invalid encoders `BM_ERR_INVALID`.
 - **Pipeline cache**: `library_new_pipeline_cache(lib, out)`, `pipeline_cache_get(cache,
   name, name_len, out)`, `pipeline_cache_count(cache)`. Release the cache and every
   returned pipeline independently, including cache hits.

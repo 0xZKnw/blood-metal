@@ -200,6 +200,64 @@ pub fn Library.new_function(lib: Library, name: str) -> Function needs { MetalSy
     Function { handle }
 }
 
+/// A scalar value for an indexed Metal function constant.
+@derive(Copy)
+pub enum FunctionConstantValue {
+    Bool(bool),
+    Uint(u32),
+    Int(i32),
+    Float(f32),
+}
+
+/// One indexed function constant for `Library.new_function_with_constants`.
+pub struct FunctionConstant {
+    pub index: u32,
+    pub value: FunctionConstantValue,
+}
+
+priv fn function_constant_bytes(constants: [FunctionConstant]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(constants.len() * 16)
+    for c in constants {
+        out.push_u32_le(c.index)
+        match c.value {
+            .Bool(v) => {
+                out.push_u32_le(0u32)
+                out.push_u64_le(if v { 1u64 } else { 0u64 })
+            }
+            .Uint(v) => {
+                out.push_u32_le(1u32)
+                out.push_u64_le(v.to_u64())
+            }
+            .Int(v) => {
+                out.push_u32_le(2u32)
+                out.push_u64_le(v.to_u32().to_u64())
+            }
+            .Float(v) => {
+                out.push_u32_le(3u32)
+                out.push_u64_le(v.to_bits().to_u64())
+            }
+        }
+    }
+    out
+}
+
+/// Compiles a compute function specialized with indexed bool/uint/int/float constants.
+/// Specialized functions are compiled explicitly with `Device.new_pipeline`; the
+/// name-only `PipelineCache` never caches or returns them.
+pub fn Library.new_function_with_constants(
+    lib: Library,
+    name: str,
+    constants: [FunctionConstant],
+) -> Function needs { MetalSys } fails { Error } {
+    let entries: Vec<u8> = function_constant_bytes(constants)
+    let handle: u64 = 0
+    let rc: i32 = MetalSys.bm_library_new_function_with_constants(lib.handle, name, entries, mut handle)
+    if rc != 0 {
+        fail take_error()
+    }
+    Function { handle }
+}
+
 pub fn Library.close(move lib: Library) needs { MetalSys } {
     MetalSys.bm_release(lib.handle)
 }
@@ -289,6 +347,30 @@ pub fn CommandBuffer.close(move cb: CommandBuffer) needs { MetalSys } {
 
 pub fn Encoder.set_pipeline(enc: Encoder, p: Pipeline) needs { MetalSys } fails { Error } {
     let rc: i32 = MetalSys.bm_encoder_set_pipeline(enc.handle, p.handle)
+    if rc != 0 {
+        fail take_error()
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum BarrierScope {
+    Buffers,
+    Textures,
+    BuffersAndTextures,
+}
+
+priv fn barrier_scope_code(s: BarrierScope) -> u32 {
+    match s {
+        .Buffers => 1u32,
+        .Textures => 2u32,
+        .BuffersAndTextures => 3u32,
+    }
+}
+
+/// Orders prior compute dispatches in this encoder before subsequent dispatches for the
+/// selected buffer and/or texture scope (`memoryBarrierWithScope:`).
+pub fn Encoder.memory_barrier(enc: Encoder, scope: BarrierScope) needs { MetalSys } fails { Error } {
+    let rc: i32 = MetalSys.bm_encoder_memory_barrier(enc.handle, barrier_scope_code(scope))
     if rc != 0 {
         fail take_error()
     }

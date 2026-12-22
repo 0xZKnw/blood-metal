@@ -11,10 +11,10 @@
 use std::time::{Duration, Instant};
 
 use blood_metal::{
-    capture_supported, start_capture, stop_capture, ArgumentDescriptor, CmdStatus, CompileOptions,
-    Device, ARG_ACCESS_READ_ONLY, ARG_ACCESS_READ_WRITE, ERR_API, ERR_COMPILE, ERR_RANGE,
-    ERR_UNSUPPORTED, FAMILY_METAL3, LANGUAGE_VERSION_4_0, STORAGE_PRIVATE, STORAGE_SHARED,
-    TEXTURE_FORMAT_RGBA8_UNORM, USAGE_READ, USAGE_WRITE,
+    capture_supported, start_capture, stop_capture, ArgumentDescriptor, BarrierScope, CmdStatus,
+    CompileOptions, Device, FunctionConstant, ARG_ACCESS_READ_ONLY, ARG_ACCESS_READ_WRITE, ERR_API,
+    ERR_COMPILE, ERR_RANGE, ERR_UNSUPPORTED, FAMILY_METAL3, LANGUAGE_VERSION_4_0, STORAGE_PRIVATE,
+    STORAGE_SHARED, TEXTURE_FORMAT_RGBA8_UNORM, USAGE_READ, USAGE_WRITE,
 };
 
 const ADD_MSL: &str = r#"
@@ -42,6 +42,34 @@ kernel void add_scalar(
     uint i [[thread_position_in_grid]]
 ) {
     out[i] = a[i] + s;
+}
+"#;
+
+const SPECIALIZE_AND_BARRIER_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+constant bool NEGATE [[function_constant(0)]];
+constant uint SCALE [[function_constant(1)]];
+constant int OFFSET [[function_constant(2)]];
+constant float BIAS [[function_constant(3)]];
+
+kernel void specialize(
+    device const float* in [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {
+    float v = in[i] * float(SCALE) + float(OFFSET) + BIAS;
+    if (NEGATE) { v = -v; }
+    out[i] = v;
+}
+
+kernel void seed(device float* data [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    data[i] = float(i + 1);
+}
+
+kernel void transform(device float* data [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    data[i] = data[i] * 10.0f + 1.0f;
 }
 "#;
 
@@ -223,6 +251,63 @@ fn run() -> blood_metal::Result<()> {
     }
     assert!(worst2 < 1e-5, "worst diff {worst2}");
     println!("PASS add_scalar/set_bytes: max_abs_err={worst2}");
+
+    // Typed function constants + compute memory barrier.
+    {
+        let lib = dev.new_library(SPECIALIZE_AND_BARRIER_MSL)?;
+        let spec_fn = lib.new_function_with_constants(
+            "specialize",
+            &[
+                FunctionConstant::boolean(0, true),
+                FunctionConstant::uint(1, 2),
+                FunctionConstant::int(2, -3),
+                FunctionConstant::float(3, 0.5),
+            ],
+        )?;
+        let spec_pipe = dev.new_pipeline(&spec_fn)?;
+        let spec_in = dev.new_buffer(4)?;
+        let spec_out = dev.new_buffer(4)?;
+        spec_in.write_f32(0, &[2.0])?;
+        let cb_spec = queue.new_command_buffer()?;
+        let enc_spec = cb_spec.compute_encoder()?;
+        enc_spec.set_pipeline(&spec_pipe)?;
+        enc_spec.set_buffer(0, &spec_in, 0)?;
+        enc_spec.set_buffer(1, &spec_out, 0)?;
+        enc_spec.dispatch(1, 1, 1, 1, 1, 1)?;
+        enc_spec.end()?;
+        cb_spec.commit()?;
+        cb_spec.wait()?;
+        assert_eq!(cb_spec.status(), CmdStatus::Completed);
+        let got_spec = spec_out.read_f32(0, 1)?[0];
+        assert!((got_spec + 1.5).abs() < 1e-5, "got {got_spec}");
+
+        let seed_fn = lib.function("seed")?;
+        let transform_fn = lib.function("transform")?;
+        let seed_pipe = dev.new_pipeline(&seed_fn)?;
+        let transform_pipe = dev.new_pipeline(&transform_fn)?;
+        let bar_buf = dev.new_buffer(16)?;
+        let cb_bar = queue.new_command_buffer()?;
+        let enc_bar = cb_bar.compute_encoder()?;
+        enc_bar.set_pipeline(&seed_pipe)?;
+        enc_bar.set_buffer(0, &bar_buf, 0)?;
+        enc_bar.dispatch(1, 1, 1, 4, 1, 1)?;
+        enc_bar.memory_barrier(BarrierScope::Buffers)?;
+        enc_bar.set_pipeline(&transform_pipe)?;
+        enc_bar.dispatch(1, 1, 1, 4, 1, 1)?;
+        enc_bar.end()?;
+        cb_bar.commit()?;
+        cb_bar.wait()?;
+        assert_eq!(cb_bar.status(), CmdStatus::Completed);
+        let got_bar = bar_buf.read_f32(0, 4)?;
+        for (index, want) in [11.0f32, 21.0, 31.0, 41.0].into_iter().enumerate() {
+            assert!(
+                (got_bar[index] - want).abs() < 1e-5,
+                "barrier output {index}: {} != {want}",
+                got_bar[index]
+            );
+        }
+        println!("PASS function constants (out={got_spec}) + memory barrier [11,21,31,41]");
+    }
 
     // Storage modes, private guard, blit fill/copy and private buffer roundtrip.
     {

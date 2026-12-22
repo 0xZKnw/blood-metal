@@ -73,6 +73,34 @@ kernel void arg_add(constant ArgAddArgs& args [[buffer(0)]], uint i [[thread_pos
 }
 """
 
+SPECIALIZE_AND_BARRIER_MSL = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant bool NEGATE [[function_constant(0)]];
+constant uint SCALE [[function_constant(1)]];
+constant int OFFSET [[function_constant(2)]];
+constant float BIAS [[function_constant(3)]];
+
+kernel void specialize(
+    device const float* in [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {
+    float v = in[i] * float(SCALE) + float(OFFSET) + BIAS;
+    if (NEGATE) { v = -v; }
+    out[i] = v;
+}
+
+kernel void seed(device float* data [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    data[i] = float(i + 1);
+}
+
+kernel void transform(device float* data [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    data[i] = data[i] * 10.0f + 1.0f;
+}
+"""
+
 N = 1024
 
 
@@ -219,6 +247,61 @@ def main() -> int:
         pipeline.close()
         function.close()
         library.close()
+
+        # --- typed function constants + compute memory barrier -----------------
+        with dev.new_library(SPECIALIZE_AND_BARRIER_MSL) as spec_lib:
+            with spec_lib.new_function_with_constants(
+                "specialize",
+                [
+                    bm.FunctionConstant.bool(0, True),
+                    bm.FunctionConstant.uint(1, 2),
+                    bm.FunctionConstant.int(2, -3),
+                    bm.FunctionConstant.float(3, 0.5),
+                ],
+            ) as spec_fn, dev.new_pipeline(spec_fn) as spec_pipe:
+                with dev.new_buffer(4) as spec_in, dev.new_buffer(4) as spec_out:
+                    spec_in.write_f32([2.0])
+                    with queue.new_command_buffer() as cb_spec:
+                        enc_spec = cb_spec.compute_encoder()
+                        try:
+                            enc_spec.set_pipeline(spec_pipe)
+                            enc_spec.set_buffer(0, spec_in, 0)
+                            enc_spec.set_buffer(1, spec_out, 0)
+                            enc_spec.dispatch(1, 1, 1, 1, 1, 1)
+                            enc_spec.end()
+                        finally:
+                            enc_spec.close()
+                        cb_spec.commit()
+                        cb_spec.wait()
+                        assert cb_spec.status == bm.STATUS_COMPLETED
+                    got_spec = spec_out.read_f32(1)[0]
+                    assert abs(got_spec - (-1.5)) < 1e-5, got_spec
+            with spec_lib.function("seed") as seed_fn, \
+                    spec_lib.function("transform") as trans_fn, \
+                    dev.new_pipeline(seed_fn) as seed_pipe, \
+                    dev.new_pipeline(trans_fn) as trans_pipe:
+                with dev.new_buffer(16) as bar_buf:
+                    with queue.new_command_buffer() as cb_bar:
+                        enc_bar = cb_bar.compute_encoder()
+                        try:
+                            enc_bar.set_pipeline(seed_pipe)
+                            enc_bar.set_buffer(0, bar_buf, 0)
+                            enc_bar.dispatch(1, 1, 1, 4, 1, 1)
+                            enc_bar.memory_barrier(bm.BarrierScope.BUFFERS)
+                            enc_bar.set_pipeline(trans_pipe)
+                            enc_bar.dispatch(1, 1, 1, 4, 1, 1)
+                            enc_bar.end()
+                        finally:
+                            enc_bar.close()
+                        cb_bar.commit()
+                        cb_bar.wait()
+                        assert cb_bar.status == bm.STATUS_COMPLETED
+                    got_bar = bar_buf.read_f32(4)
+                    want_bar = [11.0, 21.0, 31.0, 41.0]
+                    assert all(
+                        abs(g - w) < 1e-5 for g, w in zip(got_bar, want_bar)
+                    ), got_bar
+        print("PASS function constants (0=-1.5) + memory barrier [11,21,31,41]")
 
         # --- storage modes, private guard, blit fill/copy, private roundtrip ---
         with dev.new_buffer_with_storage(64, bm.STORAGE_SHARED) as shared_a, \

@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #import <dispatch/dispatch.h>
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -455,6 +456,163 @@ int32_t bm_library_new_function(uint64_t library, const uint8_t *name, size_t na
     return BM_OK;
 }
 
+static uint32_t bm_read_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t bm_read_u64_le(const uint8_t *p) {
+    return (uint64_t)bm_read_u32_le(p) | ((uint64_t)bm_read_u32_le(p + 4) << 32);
+}
+
+int32_t bm_library_new_function_with_constants(
+    uint64_t library,
+    const uint8_t *name, size_t name_len,
+    const uint8_t *constants, size_t constants_len,
+    uint64_t *out_function) {
+    if (out_function == NULL) {
+        bm_set_error("bm_library_new_function_with_constants: null out_function");
+        return BM_ERR_INVALID;
+    }
+    *out_function = 0;
+    if (name == NULL || name_len == 0) {
+        bm_set_error("bm_library_new_function_with_constants: empty function name");
+        return BM_ERR_INVALID;
+    }
+    if (constants == NULL && constants_len != 0) {
+        bm_set_error("bm_library_new_function_with_constants: null constants");
+        return BM_ERR_INVALID;
+    }
+    if (constants_len % 16 != 0) {
+        bm_set_error("function constant records must be 16 bytes each");
+        return BM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        id<MTLLibrary> lib = (__bridge id<MTLLibrary>)(void *)(uintptr_t)library;
+        if (lib == nil) {
+            bm_set_error("invalid library handle");
+            return BM_ERR_INVALID;
+        }
+        NSString *fn_name = [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding];
+        if (fn_name == nil) {
+            bm_set_error("function name is not valid UTF-8");
+            return BM_ERR_INVALID;
+        }
+        if (![[lib functionNames] containsObject:fn_name]) {
+            bm_set_error("Metal function not found in library");
+            return BM_ERR_API;
+        }
+        id<MTLFunction> base = [lib newFunctionWithName:fn_name];
+        if (base == nil) {
+            bm_set_error("Metal function not found in library");
+            return BM_ERR_API;
+        }
+        NSDictionary<NSString *, MTLFunctionConstant *> *declared = [base functionConstantsDictionary];
+        NSMutableDictionary<NSNumber *, MTLFunctionConstant *> *byIndex =
+            [NSMutableDictionary dictionaryWithCapacity:declared.count];
+        for (NSString *constantName in declared) {
+            MTLFunctionConstant *constant = declared[constantName];
+            if (constant.index < 65536u) {
+                byIndex[@(constant.index)] = constant;
+            }
+        }
+        size_t count = constants_len / 16;
+        if (count > 65536u) {
+            bm_set_error("too many function constant records");
+            return BM_ERR_RANGE;
+        }
+        // Validate every record against reflection before applying any value.
+        NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t *rec = constants + i * 16;
+            uint32_t index = bm_read_u32_le(rec);
+            uint32_t kind = bm_read_u32_le(rec + 4);
+            uint64_t raw = bm_read_u64_le(rec + 8);
+            if (kind > BM_FUNCTION_CONSTANT_FLOAT) {
+                bm_set_error("unknown function constant type code");
+                return BM_ERR_INVALID;
+            }
+            if (raw > UINT32_MAX) {
+                bm_set_error("function constant value must fit in 32 bits");
+                return BM_ERR_RANGE;
+            }
+            uint32_t lo = (uint32_t)raw;
+            if (kind == BM_FUNCTION_CONSTANT_BOOL && lo > 1u) {
+                bm_set_error("bool function constant value must be 0 or 1");
+                return BM_ERR_RANGE;
+            }
+            if (index >= 65536u) {
+                bm_set_error("function constant index must be < 65536");
+                return BM_ERR_RANGE;
+            }
+            NSNumber *key = @((NSUInteger)index);
+            if ([seen containsObject:key]) {
+                bm_set_error("duplicate function constant index");
+                return BM_ERR_INVALID;
+            }
+            [seen addObject:key];
+            MTLFunctionConstant *decl = byIndex[key];
+            if (decl == nil) {
+                bm_set_error("unknown function constant index");
+                return BM_ERR_INVALID;
+            }
+            MTLDataType expected = MTLDataTypeBool;
+            switch (kind) {
+                case BM_FUNCTION_CONSTANT_BOOL: expected = MTLDataTypeBool; break;
+                case BM_FUNCTION_CONSTANT_UINT: expected = MTLDataTypeUInt; break;
+                case BM_FUNCTION_CONSTANT_INT: expected = MTLDataTypeInt; break;
+                case BM_FUNCTION_CONSTANT_FLOAT: expected = MTLDataTypeFloat; break;
+            }
+            if (decl.type != expected) {
+                if (decl.type == MTLDataTypeBool || decl.type == MTLDataTypeUInt ||
+                    decl.type == MTLDataTypeInt || decl.type == MTLDataTypeFloat) {
+                    bm_set_error("function constant type mismatch");
+                } else {
+                    bm_set_error("unsupported function constant type");
+                }
+                return BM_ERR_INVALID;
+            }
+        }
+        MTLFunctionConstantValues *values = [[MTLFunctionConstantValues alloc] init];
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t *rec = constants + i * 16;
+            uint32_t index = bm_read_u32_le(rec);
+            uint32_t kind = bm_read_u32_le(rec + 4);
+            uint32_t lo = (uint32_t)bm_read_u64_le(rec + 8);
+            switch (kind) {
+                case BM_FUNCTION_CONSTANT_BOOL: {
+                    bool v = lo != 0;
+                    [values setConstantValue:&v type:MTLDataTypeBool atIndex:(NSUInteger)index];
+                    break;
+                }
+                case BM_FUNCTION_CONSTANT_UINT: {
+                    uint32_t v = lo;
+                    [values setConstantValue:&v type:MTLDataTypeUInt atIndex:(NSUInteger)index];
+                    break;
+                }
+                case BM_FUNCTION_CONSTANT_INT: {
+                    int32_t v = (int32_t)lo;
+                    [values setConstantValue:&v type:MTLDataTypeInt atIndex:(NSUInteger)index];
+                    break;
+                }
+                case BM_FUNCTION_CONSTANT_FLOAT: {
+                    float v = 0.0f;
+                    memcpy(&v, &lo, sizeof v);
+                    [values setConstantValue:&v type:MTLDataTypeFloat atIndex:(NSUInteger)index];
+                    break;
+                }
+            }
+        }
+        NSError *err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:fn_name constantValues:values error:&err];
+        if (fn == nil) {
+            bm_set_nserror(err, "newFunctionWithName:constantValues:error: failed");
+            return BM_ERR_COMPILE;
+        }
+        *out_function = bm_keep(fn);
+    }
+    return BM_OK;
+}
+
 int32_t bm_device_new_pipeline(uint64_t device, uint64_t function, uint64_t *out_pipeline) {
     if (out_pipeline == NULL) {
         bm_set_error("bm_device_new_pipeline: null out_pipeline");
@@ -785,6 +943,27 @@ int32_t bm_encoder_set_pipeline(uint64_t encoder, uint64_t pipeline) {
             return BM_ERR_INVALID;
         }
         [enc setComputePipelineState:pipe];
+    }
+    return BM_OK;
+}
+
+int32_t bm_encoder_memory_barrier(uint64_t encoder, uint32_t scope) {
+    if (scope == 0 || (scope & ~(uint32_t)(BM_BARRIER_BUFFERS | BM_BARRIER_TEXTURES)) != 0) {
+        bm_set_error("barrier scope must be buffers (1), textures (2), or both (3)");
+        return BM_ERR_RANGE;
+    }
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        if (enc == nil) {
+            bm_set_error("invalid encoder handle");
+            return BM_ERR_INVALID;
+        }
+        if (@available(macOS 10.14, *)) {
+            [enc memoryBarrierWithScope:(MTLBarrierScope)scope];
+        } else {
+            bm_set_error("compute memory barriers require macOS 10.14 or newer");
+            return BM_ERR_UNSUPPORTED;
+        }
     }
     return BM_OK;
 }

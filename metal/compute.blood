@@ -1,6 +1,9 @@
 namespace metal
 
-/// In-memory cache scoped to one compiled library. Close the cache and each
+/// In-memory, name-only cache scoped to one compiled library. It caches ordinary
+/// functions looked up by name through `PipelineCache.get`; specialized function
+/// constants compile through `Library.new_function_with_constants` and
+/// `Device.new_pipeline` without entering this cache. Close the cache and each
 /// returned pipeline independently. Failed lookups do not create entries.
 pub struct PipelineCache {
     handle: u64,

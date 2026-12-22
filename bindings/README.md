@@ -34,12 +34,17 @@ Standard library only (`ctypes`). No build step and no third-party packages.
   queue command-buffer variants, heap storage modes and residency sets are all wrapped.
   `Device.new_argument_encoder` accepts 3..5-int tuples
   `(kind, access, index[, array_length[, texture_type]])`.
+  `Library.new_function_with_constants(name, constants)` takes typed
+  `FunctionConstant.bool/uint/int/float(index, value)` objects and compiles with explicit
+  `Device.new_pipeline`. Use `encoder.memory_barrier(BarrierScope.BUFFERS)` for buffers;
+  `BarrierScope.TEXTURES` and `BarrierScope.BUFFERS_AND_TEXTURES` are also available.
 - `test_smoke.py` — compiles MSL at runtime, runs `add_f32` on 1024 elements, checks error
-  paths (range + compile failure), `set_bytes`, storage modes (private CPU write rejected,
-  shared->private->shared blit roundtrip), blit fill/copy, no-copy mmap buffer, private texture
-  blit, MSL 4.0 compile options + thread execution width, `dispatch_threads` with threadgroup
-  memory, argument buffer kernel, MTLEvent cross-queue sync + completion counter, queue
-  variants, heap modes, residency sets, capture (when supported), and the high-level helper.
+  paths (range + compile failure), `set_bytes`, typed function constants + compute memory
+  barrier, storage modes (private CPU write rejected, shared->private->shared blit roundtrip),
+  blit fill/copy, no-copy mmap buffer, private texture blit, MSL 4.0 compile options + thread
+  execution width, `dispatch_threads` with threadgroup memory, argument buffer kernel, MTLEvent
+  cross-queue sync + completion counter, queue variants, heap modes, residency sets, capture
+  (when supported), and the high-level helper.
 
 Library resolution: `BLOOD_METAL_LIB` if set (relative paths are resolved against the current
 directory), otherwise `../../capi/libbloodmetal.dylib` relative to `blood_metal.py`.
@@ -72,7 +77,10 @@ entry encoding), `Error`, `CmdStatus`, status/storage/usage/language/format/fami
 constants (`ERR_UNSUPPORTED = 7`), capture helpers (`capture_supported()`, `start_capture()`,
 `stop_capture()`), and `last_error()`. `Device::new_argument_encoder` takes
 `&[ArgumentDescriptor]` (`pointer`/`texture`/`sampler` constructors) or raw `&[u8]` entries via
-`new_argument_encoder_raw`.
+`new_argument_encoder_raw`. `Library::new_function_with_constants(name, &[FunctionConstant])`
+uses typed `FunctionConstant::boolean/uint/int/float(index, value)` helpers and explicit
+`Device::new_pipeline` (not `PipelineCache`); `Encoder::memory_barrier(BarrierScope::...)`
+supports `Buffers`, `Textures`, and `BuffersAndTextures`.
 
 `build.rs` resolves the library directory in this order:
 
@@ -100,12 +108,13 @@ RUSTFLAGS="-L $PWD/capi -C link-arg=-Wl,-rpath,$PWD/capi" \
 
 (If you only set the search path and skip the rpath, run with
 `DYLD_FALLBACK_LIBRARY_PATH=$PWD/capi`.) `examples/smoke.rs` compiles MSL at runtime, runs
-`add_f32` on 1024 floats, verifies results and error paths, exercises `set_bytes`, storage modes
-(private write rejected + shared->private->shared blit roundtrip), blit fill/copy, private
-texture blit, MSL 4.0 compile options with fast math off, thread execution width,
-`dispatch_threads` + threadgroup memory, an argument buffer kernel, MTLEvent cross-queue
-signal/wait + completion counter, queue command-buffer variants, heap modes, residency sets,
-and capture (when supported), then prints `PASS: all Rust smoke tests passed`.
+`add_f32` on 1024 floats, verifies results and error paths, exercises `set_bytes`, typed
+function constants + compute memory barrier, storage modes (private write rejected +
+shared->private->shared blit roundtrip), blit fill/copy, private texture blit, MSL 4.0 compile
+options with fast math off, thread execution width, `dispatch_threads` + threadgroup memory, an
+argument buffer kernel, MTLEvent cross-queue signal/wait + completion counter, queue command-buffer
+variants, heap modes, residency sets, and capture (when supported), then prints
+`PASS: all Rust smoke tests passed`.
 
 ### Notes
 

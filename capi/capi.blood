@@ -21,6 +21,7 @@ priv extern service Shim {
     fn bm_device_new_queue(device: u64, mut out_queue: u64) -> i32 = "bm_device_new_queue";
     fn bm_device_new_library(device: u64, source: [u8], mut out_library: u64) -> i32 = "bm_device_new_library";
     fn bm_library_new_function(library: u64, name: [u8], mut out_function: u64) -> i32 = "bm_library_new_function";
+    fn bm_library_new_function_with_constants(library: u64, name: [u8], constants: [u8], mut out_function: u64) -> i32 = "bm_library_new_function_with_constants";
     fn bm_device_new_pipeline(device: u64, function: u64, mut out_pipeline: u64) -> i32 = "bm_device_new_pipeline";
     fn bm_library_new_pipeline_cache(library: u64, mut out_cache: u64) -> i32 = "bm_library_new_pipeline_cache";
     fn bm_pipeline_cache_get(cache: u64, name: [u8], mut out_pipeline: u64) -> i32 = "bm_pipeline_cache_get";
@@ -38,6 +39,7 @@ priv extern service Shim {
     fn bm_queue_new_command_buffer(queue: u64, mut out_cb: u64) -> i32 = "bm_queue_new_command_buffer";
     fn bm_cb_new_compute_encoder(cb: u64, mut out_encoder: u64) -> i32 = "bm_cb_new_compute_encoder";
     fn bm_encoder_set_pipeline(encoder: u64, pipeline: u64) -> i32 = "bm_encoder_set_pipeline";
+    fn bm_encoder_memory_barrier(encoder: u64, scope: u32) -> i32 = "bm_encoder_memory_barrier";
     fn bm_encoder_set_buffer(encoder: u64, index: u64, buffer: u64, offset: u64) -> i32 = "bm_encoder_set_buffer";
     fn bm_encoder_set_buffers(encoder: u64, first: u64, pairs: [u64]) -> i32 = "bm_encoder_set_buffers";
     fn bm_encoder_set_bytes(encoder: u64, index: u64, src: [u8]) -> i32 = "bm_encoder_set_bytes";
@@ -231,6 +233,21 @@ pub fn blood_metal_library_new_function(lib: u64, name: [u8], mut out: u64) -> i
     }
 }
 
+/// `constants` is packed 16-byte little-endian records `[index: u32, type: u32, value: u64]`.
+/// Type codes: 0=bool, 1=uint, 2=int, 3=float. The value occupies the low 32 bits (0/1 for
+/// bool); the upper 32 bits must be zero. Indexed records must be unique.
+@export("blood_metal_library_new_function_with_constants")
+pub fn blood_metal_library_new_function_with_constants(
+    lib: u64,
+    name: [u8],
+    constants: [u8],
+    mut out: u64,
+) -> i32 {
+    provide { Shim } {
+        Shim.bm_library_new_function_with_constants(lib, name, constants, mut out)
+    }
+}
+
 @export("blood_metal_library_new_pipeline_cache")
 pub fn blood_metal_library_new_pipeline_cache(lib: u64, mut out: u64) -> i32 {
     provide { Shim } { Shim.bm_library_new_pipeline_cache(lib, mut out) }
@@ -325,6 +342,14 @@ pub fn blood_metal_cb_new_compute_encoder(cb: u64, mut out: u64) -> i32 {
 pub fn blood_metal_encoder_set_pipeline(enc: u64, pipe: u64) -> i32 {
     provide { Shim } {
         Shim.bm_encoder_set_pipeline(enc, pipe)
+    }
+}
+
+/// `scope` is a nonzero bitmask: 1=buffers, 2=textures, 3=both.
+@export("blood_metal_encoder_memory_barrier")
+pub fn blood_metal_encoder_memory_barrier(enc: u64, scope: u32) -> i32 {
+    provide { Shim } {
+        Shim.bm_encoder_memory_barrier(enc, scope)
     }
 }
 

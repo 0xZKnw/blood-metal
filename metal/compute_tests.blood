@@ -1,5 +1,40 @@
 namespace metal
 
+const SPECIALIZE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant bool NEGATE [[function_constant(0)]];
+constant uint SCALE [[function_constant(1)]];
+constant int OFFSET [[function_constant(2)]];
+constant float BIAS [[function_constant(3)]];
+constant float OPTIONAL_BIAS [[function_constant(7)]];
+
+kernel void specialize(
+    device const float* in [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {
+    float v = in[i] * float(SCALE) + float(OFFSET) + BIAS;
+    if (NEGATE) { v = -v; }
+    if (is_function_constant_defined(OPTIONAL_BIAS)) { v += OPTIONAL_BIAS; }
+    out[i] = v;
+}
+"""
+
+const BARRIER_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void seed(device float* data [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    data[i] = float(i + 1);
+}
+
+kernel void transform(device float* data [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    data[i] = data[i] * 10.0f + 1.0f;
+}
+"""
+
 test "pipeline cache retains its library, caches successes and returns independent handles" {
     provide { MetalSys } {
         let dev = Device.system_default()?
@@ -87,6 +122,282 @@ test "batch binding validates every slot before mutation and dispatches partial 
         out.read_u16(8, mut got)?
         for i in 0..407u64 {
             assert got[i].to_u64() == 5 + i / 37
+        }
+        ()
+    }
+}
+
+test "function constants specialize kernels and bypass name-only pipeline cache" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let lib = dev.new_library(SPECIALIZE_MSL)?
+        defer lib.close()
+        let cache = lib.new_pipeline_cache()?
+        defer cache.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let input = dev.new_buffer(16)?
+        defer input.close()
+        let out_a = dev.new_buffer(16)?
+        defer out_a.close()
+        let out_b = dev.new_buffer(16)?
+        defer out_b.close()
+        let xs: [f32; 4] = [2.0, -1.0, 0.5, 4.0]
+        input.write_f32(0, xs)?
+
+        let a: [FunctionConstant; 4] = [
+            FunctionConstant { index: 0, value: .Bool(true) },
+            FunctionConstant { index: 1, value: .Uint(2) },
+            FunctionConstant { index: 2, value: .Int(-3) },
+            FunctionConstant { index: 3, value: .Float(0.5) },
+        ]
+        let b: [FunctionConstant; 4] = [
+            FunctionConstant { index: 0, value: .Bool(false) },
+            FunctionConstant { index: 1, value: .Uint(5) },
+            FunctionConstant { index: 2, value: .Int(4) },
+            FunctionConstant { index: 3, value: .Float(-0.5) },
+        ]
+        let fn_a = lib.new_function_with_constants("specialize", a)?
+        defer fn_a.close()
+        let fn_b = lib.new_function_with_constants("specialize", b)?
+        defer fn_b.close()
+        let pipe_a = dev.new_pipeline(fn_a)?
+        defer pipe_a.close()
+        let pipe_b = dev.new_pipeline(fn_b)?
+        defer pipe_b.close()
+        assert cache.count() == 0
+
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        enc.set_buffers(0, [input.at(0), out_a.at(0)])?
+        enc.dispatch_1d(pipe_a, 4)?
+        enc.set_buffers(0, [input.at(0), out_b.at(0)])?
+        enc.dispatch_1d(pipe_b, 4)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let got_a: [f32; 4] = [0.0; 4]
+        out_a.read_f32(0, mut got_a)?
+        let got_b: [f32; 4] = [0.0; 4]
+        out_b.read_f32(0, mut got_b)?
+        let want_a: [f32; 4] = [-1.5, 4.5, 1.5, -5.5]
+        let want_b: [f32; 4] = [13.5, -1.5, 6.0, 23.5]
+        for i in 0..4u64 {
+            assert (got_a[i] - want_a[i]).abs() < 1.0e-5
+            assert (got_b[i] - want_b[i]).abs() < 1.0e-5
+            assert (got_a[i] - got_b[i]).abs() > 1.0
+        }
+        assert cache.count() == 0
+        ()
+    }
+}
+
+test "function constants reject malformed values and absent functions" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let lib = dev.new_library(SPECIALIZE_MSL)?
+        defer lib.close()
+
+        let absent: [FunctionConstant; 1] = [
+            FunctionConstant { index: 0, value: .Bool(true) },
+        ]
+        let missing = try {
+            let f = lib.new_function_with_constants("missing_kernel", absent)?
+            f.close()
+            false
+        } catch { Error { message } => message.contains("not found") }
+        assert missing
+
+        let duplicate: [FunctionConstant; 2] = [
+            FunctionConstant { index: 0, value: .Bool(true) },
+            FunctionConstant { index: 0, value: .Uint(2) },
+        ]
+        let dup_rejected = try {
+            let f = lib.new_function_with_constants("specialize", duplicate)?
+            f.close()
+            false
+        } catch { Error { message } => message.contains("duplicate") }
+        assert dup_rejected
+
+        let mismatch: [FunctionConstant; 4] = [
+            FunctionConstant { index: 0, value: .Uint(1) },
+            FunctionConstant { index: 1, value: .Uint(2) },
+            FunctionConstant { index: 2, value: .Int(-3) },
+            FunctionConstant { index: 3, value: .Float(0.5) },
+        ]
+        let wrong_type = try {
+            let f = lib.new_function_with_constants("specialize", mismatch)?
+            f.close()
+            false
+        } catch { Error { message } => message.contains("type mismatch") }
+        assert wrong_type
+
+        let unknown: [FunctionConstant; 1] = [
+            FunctionConstant { index: 99, value: .Float(1.0) },
+        ]
+        let unknown_index = try {
+            let f = lib.new_function_with_constants("specialize", unknown)?
+            f.close()
+            false
+        } catch { Error { message } => message.contains("unknown function constant index") }
+        assert unknown_index
+
+        let extreme: [FunctionConstant; 1] = [
+            FunctionConstant { index: 4294967295u32, value: .Float(1.0) },
+        ]
+        let extreme_index = try {
+            let f = lib.new_function_with_constants("specialize", extreme)?
+            f.close()
+            false
+        } catch { Error { message } => message.contains("65536") }
+        assert extreme_index
+
+        let truncated: [u8; 15] = [0; 15]
+        let raw_handle: u64 = 0
+        assert MetalSys.bm_library_new_function_with_constants(lib.handle, "specialize", truncated, mut raw_handle) != 0
+        assert raw_handle == 0
+        assert take_error().message.contains("16 bytes")
+
+        let bad_bool: [u8; 16] = [
+            0, 0, 0, 0,
+            0, 0, 0, 0,
+            2, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let bool_handle: u64 = 0
+        assert MetalSys.bm_library_new_function_with_constants(lib.handle, "specialize", bad_bool, mut bool_handle) != 0
+        assert bool_handle == 0
+        assert take_error().message.contains("bool")
+
+        let bad_type: [u8; 16] = [
+            0, 0, 0, 0,
+            9, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let type_handle: u64 = 0
+        assert MetalSys.bm_library_new_function_with_constants(lib.handle, "specialize", bad_type, mut type_handle) != 0
+        assert type_handle == 0
+        assert take_error().message.contains("type code")
+        ()
+    }
+}
+
+test "optional function constants may be omitted or specialized" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let lib = dev.new_library(SPECIALIZE_MSL)?
+        defer lib.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let input = dev.new_buffer(4)?
+        defer input.close()
+        let out = dev.new_buffer(4)?
+        defer out.close()
+        let xs: [f32; 1] = [2.0]
+        input.write_f32(0, xs)?
+
+        let required: [FunctionConstant; 4] = [
+            FunctionConstant { index: 0, value: .Bool(true) },
+            FunctionConstant { index: 1, value: .Uint(2) },
+            FunctionConstant { index: 2, value: .Int(-3) },
+            FunctionConstant { index: 3, value: .Float(0.5) },
+        ]
+        let fn_omitted = lib.new_function_with_constants("specialize", required)?
+        defer fn_omitted.close()
+        let pipe_omitted = dev.new_pipeline(fn_omitted)?
+        defer pipe_omitted.close()
+
+        let with_optional: [FunctionConstant; 5] = [
+            FunctionConstant { index: 0, value: .Bool(true) },
+            FunctionConstant { index: 1, value: .Uint(2) },
+            FunctionConstant { index: 2, value: .Int(-3) },
+            FunctionConstant { index: 3, value: .Float(0.5) },
+            FunctionConstant { index: 7, value: .Float(10.0) },
+        ]
+        let fn_optional = lib.new_function_with_constants("specialize", with_optional)?
+        defer fn_optional.close()
+        let pipe_optional = dev.new_pipeline(fn_optional)?
+        defer pipe_optional.close()
+
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        enc.set_buffers(0, [input.at(0), out.at(0)])?
+        enc.dispatch_1d(pipe_omitted, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got_omitted: [f32; 1] = [0.0]
+        out.read_f32(0, mut got_omitted)?
+        assert (got_omitted[0] + 1.5).abs() < 1.0e-5
+
+        let cb2 = queue.new_command_buffer()?
+        defer cb2.close()
+        let enc2 = cb2.compute_encoder()?
+        defer enc2.close()
+        enc2.set_buffers(0, [input.at(0), out.at(0)])?
+        enc2.dispatch_1d(pipe_optional, 1)?
+        enc2.end()?
+        cb2.commit()?
+        cb2.wait()?
+        let got_optional: [f32; 1] = [0.0]
+        out.read_f32(0, mut got_optional)?
+        assert (got_optional[0] - 8.5).abs() < 1.0e-5
+        ()
+    }
+}
+
+test "compute memory barrier orders two dispatches for buffer scope" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let lib = dev.new_library(BARRIER_MSL)?
+        defer lib.close()
+        let seed_fn = lib.new_function("seed")?
+        defer seed_fn.close()
+        let transform_fn = lib.new_function("transform")?
+        defer transform_fn.close()
+        let seed_pipe = dev.new_pipeline(seed_fn)?
+        defer seed_pipe.close()
+        let transform_pipe = dev.new_pipeline(transform_fn)?
+        defer transform_pipe.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let data = dev.new_buffer(16)?
+        defer data.close()
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+
+        assert MetalSys.bm_encoder_memory_barrier(enc.handle, 0u32) != 0
+        assert take_error().message.contains("scope")
+        assert MetalSys.bm_encoder_memory_barrier(enc.handle, 4u32) != 0
+        assert take_error().message.contains("scope")
+
+        enc.set_pipeline(seed_pipe)?
+        enc.set_buffer(0, data, 0)?
+        enc.dispatch(1, 1, 1, 4, 1, 1)?
+        enc.memory_barrier(.Buffers)?
+        enc.set_pipeline(transform_pipe)?
+        enc.dispatch(1, 1, 1, 4, 1, 1)?
+        enc.memory_barrier(.Textures)?
+        enc.memory_barrier(.BuffersAndTextures)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let got: [f32; 4] = [0.0; 4]
+        data.read_f32(0, mut got)?
+        let want: [f32; 4] = [11.0, 21.0, 31.0, 41.0]
+        for i in 0..4u64 {
+            assert (got[i] - want[i]).abs() < 1.0e-5
         }
         ()
     }

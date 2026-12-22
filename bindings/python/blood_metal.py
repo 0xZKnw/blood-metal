@@ -13,6 +13,7 @@ from __future__ import annotations
 import ctypes
 import os
 import struct
+from enum import IntEnum
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -85,6 +86,77 @@ STATUS_COMMITTED = 2
 STATUS_SCHEDULED = 3
 STATUS_COMPLETED = 4
 STATUS_ERROR = 5
+
+# MTLBarrierScope bit values for Encoder.memory_barrier.
+class BarrierScope(IntEnum):
+    BUFFERS = 1
+    TEXTURES = 2
+    BUFFERS_AND_TEXTURES = 3
+
+
+# Function constant type codes packed into the C ABI 16-byte records.
+FUNCTION_CONSTANT_BOOL = 0
+FUNCTION_CONSTANT_UINT = 1
+FUNCTION_CONSTANT_INT = 2
+FUNCTION_CONSTANT_FLOAT = 3
+
+
+class FunctionConstant:
+    """One indexed scalar function constant (bool, uint, int or float).
+
+    Construct with ``FunctionConstant.bool(index, value)``, ``.uint(...)``,
+    ``.int(...)`` or ``.float(...)`` and pass a sequence to
+    ``Library.new_function_with_constants``.
+    """
+
+    __slots__ = ("index", "kind", "value")
+
+    def __init__(self, index: int, kind: int, value) -> None:
+        self.index = int(index)
+        self.kind = int(kind)
+        self.value = value
+
+    @classmethod
+    def bool(cls, index: int, value: bool) -> "FunctionConstant":
+        return cls(index, FUNCTION_CONSTANT_BOOL, bool(value))
+
+    @classmethod
+    def uint(cls, index: int, value: int) -> "FunctionConstant":
+        return cls(index, FUNCTION_CONSTANT_UINT, int(value))
+
+    @classmethod
+    def int(cls, index: int, value: int) -> "FunctionConstant":
+        return cls(index, FUNCTION_CONSTANT_INT, int(value))
+
+    @classmethod
+    def float(cls, index: int, value: float) -> "FunctionConstant":
+        return cls(index, FUNCTION_CONSTANT_FLOAT, float(value))
+
+
+def _pack_function_constant(constant: FunctionConstant) -> bytes:
+    index = int(constant.index)
+    if index < 0 or index > 0xFFFFFFFF:
+        raise ValueError("function constant index must fit in u32")
+    kind = int(constant.kind)
+    if kind == FUNCTION_CONSTANT_BOOL:
+        if not isinstance(constant.value, bool):
+            raise TypeError("bool function constant value must be a bool")
+        raw = 1 if constant.value else 0
+    elif kind == FUNCTION_CONSTANT_UINT:
+        value = int(constant.value)
+        if value < 0 or value > 0xFFFFFFFF:
+            raise ValueError("uint function constant value must fit in u32")
+        raw = value
+    elif kind == FUNCTION_CONSTANT_INT:
+        value = int(constant.value)
+        if value < -0x80000000 or value > 0x7FFFFFFF:
+            raise ValueError("int function constant value must fit in i32")
+        raw = value & 0xFFFFFFFF
+    elif kind == FUNCTION_CONSTANT_FLOAT:
+        raw = struct.unpack("<I", struct.pack("<f", float(constant.value)))[0]
+    else:
+        raise ValueError(f"unknown function constant kind {kind}")
+    return struct.pack("<IIQ", index, kind, raw)
 
 STATUS_NAMES = {
     STATUS_NOT_ENQUEUED: "NotEnqueued",
@@ -165,6 +237,11 @@ def _bind(lib: ctypes.CDLL) -> None:
     proto("blood_metal_device_new_queue", i32, [u64, pu64])
     proto("blood_metal_device_new_library_source", i32, [u64, vp, sz, pu64])
     proto("blood_metal_library_new_function", i32, [u64, vp, sz, pu64])
+    proto(
+        "blood_metal_library_new_function_with_constants",
+        i32,
+        [u64, vp, sz, vp, sz, pu64],
+    )
     proto("blood_metal_device_new_pipeline", i32, [u64, u64, pu64])
     proto("blood_metal_library_new_pipeline_cache", i32, [u64, pu64])
     proto("blood_metal_pipeline_cache_get", i32, [u64, vp, sz, pu64])
@@ -183,6 +260,7 @@ def _bind(lib: ctypes.CDLL) -> None:
     proto("blood_metal_queue_new_command_buffer", i32, [u64, pu64])
     proto("blood_metal_cb_new_compute_encoder", i32, [u64, pu64])
     proto("blood_metal_encoder_set_pipeline", i32, [u64, u64])
+    proto("blood_metal_encoder_memory_barrier", i32, [u64, u32])
     proto("blood_metal_encoder_set_buffer", i32, [u64, u64, u64, u64])
     proto("blood_metal_encoder_set_buffers", i32, [u64, u64, vp, sz])
     proto("blood_metal_encoder_set_u32s", i32, [u64, u64, vp, sz])
@@ -487,6 +565,22 @@ class Library(_Handle):
         )
         return Function(handle)
 
+    def new_function_with_constants(
+        self, name: Union[str, bytes], constants: Sequence[FunctionConstant]
+    ) -> Function:
+        """Compile a function specialized with indexed ``FunctionConstant`` values."""
+        raw = _bytes_of(name)
+        packed = b"".join(_pack_function_constant(c) for c in constants)
+        handle = _new_handle(
+            _raw().blood_metal_library_new_function_with_constants,
+            self._handle,
+            raw,
+            len(raw),
+            packed,
+            len(packed),
+        )
+        return Function(handle)
+
 
 class Pipeline(_Handle):
     """Compiled compute pipeline state."""
@@ -518,6 +612,12 @@ class Encoder(_Handle):
             _raw().blood_metal_encoder_set_pipeline(
                 self._handle, _handle_of(pipeline)
             )
+        )
+
+    def memory_barrier(self, scope: BarrierScope = BarrierScope.BUFFERS) -> None:
+        """Order prior dispatches before later ones for a buffer/texture scope."""
+        _check(
+            _raw().blood_metal_encoder_memory_barrier(self._handle, int(scope))
         )
 
     def set_buffer(self, index: int, buffer, offset: int = 0) -> None:
