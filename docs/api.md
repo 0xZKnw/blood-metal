@@ -1,17 +1,16 @@
 # blood-metal API reference
 
 Typed Apple Metal compute bindings for Blood 0.0.19 (macOS / Apple Silicon). This document
-describes the public surface of `metal/metal.blood` plus the behaviour enforced by the
+describes the public surface of `metal/metal.blood` and `metal/compute.blood` plus the behaviour enforced by the
 Objective-C shim (`metal/shim/metal_shim.m`).
 
-Source of truth: `metal/metal.blood`, `metal/sys.blood`, `metal/shim/metal_shim.h`. If the code
+Source of truth: `metal/*.blood`, `metal/shim/metal_shim.h`. If the code
 and this document disagree, the code wins. `metal/package.blood` compiles
-`metal/shim/metal_shim.m` with `-fobjc-arc` and links `Metal` and `Foundation`;
-`metal/metal_tests.blood` currently contains 15 tests.
+`metal/shim/metal_shim.m` with `-fobjc-arc` and links `Metal` and `Foundation`.
 
 ## Ownership, errors, and calling conventions
 
-- **Opaque handles.** `Device`, `Buffer`, `Queue`, `Library`, `Function`, `Pipeline`,
+- **Opaque handles.** `Device`, `Buffer`, `Queue`, `Library`, `Function`, `Pipeline`, `PipelineCache`,
   `CommandBuffer`, `Encoder`, `Blit`, `Heap`, `Texture`, `Sampler`, `SharedEvent`, `Event`,
   `CompileOptions`, `ArgumentEncoder`, and `ResidencySet` each wrap a private `handle: u64`.
   The handle is a retained Objective-C object pointer (`__bridge_retained`); Blood never sees a
@@ -344,9 +343,9 @@ pub fn Device.new_residency_set(d: Device) -> ResidencySet needs { MetalSys } fa
   `"invalid compile options handle"`; other failures match `new_library`. The options handle can
   be reused for subsequent compilations and closed after the library is created.
 - `new_library_from_file`: loads a precompiled `.metallib` from `path`
-  (`newLibraryWithFile:error:`). `path` is UTF-8. Empty path is rejected
+  (`newLibraryWithURL:error:`). `path` is UTF-8. Empty path is rejected
   (`BM_ERR_INVALID`; empty paths are not passed to Metal); invalid UTF-8 is rejected; load
-  errors report the `NSError` description (fallback `"newLibraryWithFile failed"`).
+  errors report the `NSError` description (fallback `"newLibraryWithURL failed"`).
 - `new_library_from_bytes`: loads a precompiled `.metallib` from an in-memory byte slice
   (`newLibraryWithData:error:`). Empty `data` is rejected; load errors report the `NSError`
   description (fallback `"newLibraryWithData failed"`).
@@ -389,6 +388,9 @@ pub fn Buffer.storage_mode(b: Buffer) -> StorageMode needs { MetalSys }
 pub fn Buffer.contents_address(b: Buffer) -> u64 needs { MetalSys }
 pub fn Buffer.write(b: Buffer, offset: u64, data: [u8]) needs { MetalSys } fails { Error }
 pub fn Buffer.read(b: Buffer, offset: u64, mut dst: [u8]) needs { MetalSys } fails { Error }
+pub fn Buffer.write_u16(b: Buffer, elem_offset: u64, data: [u16]) needs { MetalSys } fails { Error }
+pub fn Buffer.read_u16(b: Buffer, elem_offset: u64, mut dst: [u16]) needs { MetalSys } fails { Error }
+pub fn Buffer.counter_value(b: Buffer) -> u64 needs { MetalSys } fails { Error }
 pub fn Buffer.write_f32(b: Buffer, elem_offset: u64, data: [f32]) needs { MetalSys } fails { Error }
 pub fn Buffer.read_f32(b: Buffer, elem_offset: u64, mut dst: [f32]) needs { MetalSys } fails { Error }
 pub fn Buffer.close(move b: Buffer) needs { MetalSys }
@@ -410,6 +412,9 @@ pub fn Buffer.close(move b: Buffer) needs { MetalSys }
   A shared buffer with null contents fails with `"buffer has no CPU-visible contents"`.
   A zero-length operation returns success immediately, before handle, private, and range checks.
   Use a blit encoder (`Blit.copy_buffer`/`fill_buffer`) to populate or read back private buffers.
+- `write_u16`/`read_u16`: offsets and lengths count 16-bit words. Bits are copied unchanged,
+  including signed, FP16 and BF16 bit patterns. The shim checks multiplication and byte bounds.
+- `counter_value`: atomic load of the first shared `u64`. See `add_completed_counter` below.
 - `write_f32`/`read_f32`: `data`/`dst` length is the number of f32 elements (4 bytes each).
   Overflow failures: `"bm_buffer_write_f32: element offset overflow"`, `"bm_buffer_write_f32:
   count overflow"` (and the `read_f32` equivalents), then the same byte checks/messages. A
@@ -458,6 +463,22 @@ pub fn Function.close(move f: Function) needs { MetalSys }
 
 - `new_function`: looks up a kernel by name (`newFunctionWithName:`). Empty name/invalid UTF-8
   fails; a missing function fails with `"Metal function not found in library"`.
+
+## PipelineCache
+
+```blood
+pub fn Library.new_pipeline_cache(lib: Library) -> PipelineCache needs { MetalSys } fails { Error }
+pub fn PipelineCache.get(cache: PipelineCache, name: str) -> Pipeline needs { MetalSys } fails { Error }
+pub fn PipelineCache.count(cache: PipelineCache) -> u64 needs { MetalSys }
+pub fn PipelineCache.close(move cache: PipelineCache) needs { MetalSys }
+```
+
+Each cache retains one library. `get` looks up an ordinary compute function by name
+and creates its pipeline on first use. Calls are synchronized within a cache. Failed
+lookups do not change `count()`. Close each returned pipeline once, even on a hit.
+Closing the cache releases its entries; previously returned handles stay valid.
+No global state, file writes or cross-library sharing. For repeated dispatches of
+the same kernel, keep the returned pipeline outside the loop.
 
 ## Pipeline
 
@@ -552,12 +573,10 @@ pub fn CommandBuffer.add_completed_counter(cb: CommandBuffer, counter: Buffer) n
 - `add_completed_counter`: registers a Metal completion handler (`addCompletedHandler`) that
   atomically increments the first `u64` of `counter` by 1 when the command buffer completes.
   `counter` must be a shared-storage buffer with CPU-visible contents (at least 8 bytes; zero
-  the first `u64` to start). The wrapper obtains the buffer's contents address and fails
-  directly with `"completion counter buffer has no CPU-visible contents"` when it is `0`
-  (private or invalid buffer); the handler captures that raw address rather than retaining the
-  buffer, so keep `counter` alive and open until the command buffer completes. Register it
-  after creating the command buffer and before `commit`; poll the buffer after
-  scheduling/completion (for example after `wait`, or in a timed loop as the tests do).
+  the first `u64` to start). The handler retains the buffer even on an unretained command
+  buffer. For no-copy memory, keep the backing allocation alive through completion.
+  Register before `commit`. Poll via `counter.counter_value()?`; avoid ordinary reads
+  and writes while a handler might be updating the counter.
 
 ### Command buffer lifecycle
 
@@ -572,7 +591,7 @@ pub fn CommandBuffer.add_completed_counter(cb: CommandBuffer, counter: Buffer) n
 5. Optionally encode synchronization: `cb.encode_signal_event(ev, value)?` /
    `cb.encode_wait_event(ev, value)?` for `SharedEvent`, or `cb.encode_signal(ev, value)?` /
    `cb.encode_wait(ev, value)?` for `Event`
-6. Optionally `cb.add_completed_counter(counter)?` (before commit; keep `counter` alive)
+6. Optionally `cb.add_completed_counter(counter)?` before commit
 7. `cb.commit()?`
 8. `cb.wait()?` (optionally `cb.wait_until_scheduled()?` first; or poll `cb.status()` /
    inspect `cb.error_message()`; after completion `cb.gpu_time_ns()` reports GPU duration in
@@ -581,6 +600,31 @@ pub fn CommandBuffer.add_completed_counter(cb: CommandBuffer, counter: Buffer) n
    order.
 
 ## Encoder
+
+### Batch binding and grid helpers
+
+```blood
+pub fn Buffer.at(b: Buffer, offset: u64) -> BufferBinding
+pub fn Encoder.set_buffers(enc: Encoder, first: u64, bindings: [BufferBinding]) needs { MetalSys } fails { Error }
+pub fn Encoder.set_u32s(enc: Encoder, index: u64, data: [u32]) needs { MetalSys } fails { Error }
+pub fn Encoder.set_u64s(enc: Encoder, index: u64, data: [u64]) needs { MetalSys } fails { Error }
+pub fn Encoder.dispatch_1d(enc: Encoder, p: Pipeline, count: u64) needs { MetalSys } fails { Error }
+pub fn Encoder.dispatch_2d(enc: Encoder, p: Pipeline, width: u64, height: u64) needs { MetalSys } fails { Error }
+```
+
+- `enc.set_buffers(1, [src.at(16), dst.at(0)])?` binds slots 1 and 2. A binding
+  borrows its buffer and stores a **byte** offset. The batch must be nonempty,
+  fit slots 0–30 and have each offset strictly below the buffer length. Validation
+  precedes a single `setBuffers:offsets:withRange:` call. Match the shader's alignment.
+- `set_u32s` and `set_u64s` copy 1–1024 or 1–512 native-endian elements into one
+  slot (4 KiB maximum). These are contiguous scalars; supply padding yourself for
+  vector and struct layouts. Example: `enc.set_u32s(0, [37u32, 11u32])?`.
+- `dispatch_1d` and `dispatch_2d` bind `p`, then dispatch the exact **thread** grid.
+  Each dimension must fit a positive `u32`. They cap groups at 256 threads and
+  the pipeline maximum, using one SIMD width along X for multi-row grids. Edge
+  groups can be smaller. Use explicit groups for algorithms with fixed geometry.
+
+### Explicit commands
 
 ```blood
 pub fn Encoder.set_pipeline(enc: Encoder, p: Pipeline) needs { MetalSys } fails { Error }
@@ -940,7 +984,8 @@ pub fn ArgumentEncoder.close(move e: ArgumentEncoder) needs { MetalSys }
 - **Ordering requirement:** call `set_argument_buffer(b, offset)` **before** any
   `set_buffer`/`set_texture`/`set_sampler` calls (Metal needs the destination argument buffer
   set on the encoder first; the shim does not enforce the order). `offset` is a byte offset
-  into `b`; `offset <= b.length()` else `"argument buffer offset out of range"`, and invalid
+  into a CPU-visible `b`; it must respect `alignment()` and leave room for
+  `encoded_length()` bytes. Invalid
   handles fail with `"invalid argument encoder or buffer handle"`. Then encode each slot with
   `set_buffer(index, buffer, offset)`, `set_texture(index, texture)`, or
   `set_sampler(index, sampler)` matching the descriptor's `index`; invalid handles fail with
@@ -1083,7 +1128,7 @@ pub fn Blit.pop_debug_group(b: Blit) needs { MetalSys } fails { Error }
 | No-copy buffer | pointer and length both nonzero; host memory stays alive | `"no-copy buffer requires a non-null pointer and nonzero length"` |
 | Buffer argument index | `< 31` (also `set_argument_buffer`) | `"buffer index must be < 31"` |
 | Buffer binding offset | `offset <= buffer.length()`, bytes | `"buffer offset out of range"` |
-| Argument buffer offset | `offset <= buffer.length()`, bytes (for `ArgumentEncoder.set_argument_buffer`/`set_buffer` and `Encoder.set_argument_buffer`) | `"argument buffer offset out of range"` |
+| Argument encoder destination | CPU-visible storage, aligned offset, `encoded_length()` bytes available | `"argument buffer offset out of range"`, `"argument buffer offset is misaligned"`, `"argument encoder cannot write private storage"` |
 | Inline bytes (`set_bytes`) | `<= 4096` bytes, index `< 31` | `"setBytes supports at most 4096 bytes"` |
 | Texture argument index | `< 32` | `"texture index must be < 32"` |
 | Sampler argument index | `< 16` | `"sampler index must be < 16"` |
@@ -1099,7 +1144,7 @@ pub fn Blit.pop_debug_group(b: Blit) needs { MetalSys } fails { Error }
 | Blit buffer range | `buffer_offset <= buffer.length()`, effective image bytes fit | `"blit source buffer range out of bounds"` (to texture), `"blit destination buffer range out of bounds"` (from texture) |
 | Argument descriptors | at least one 20-byte record, multiple of 20; Tier2 required | `"argument encoder requires at least one 20-byte descriptor entry"`, `"argument buffer tier 2 is required"` |
 | Compile options | 4.x language versions need macOS 26+; valid options handle | `"Metal 4.x language version requires macOS 26 or newer"`, `"invalid compile options handle"` |
-| Completion counter | shared buffer with CPU-visible contents (address nonzero); first `u64` incremented | `"completion counter buffer has no CPU-visible contents"`, `"completion counter address is null"` |
+| Completion counter | shared buffer of at least 8 bytes; first `u64` incremented | `"buffer access out of range"`, `"buffer storage is private; CPU access unavailable"` |
 | Capture path | nonempty valid UTF-8 path; process supports GPU trace document | `"bm_device_start_capture: empty path"`, `"capture path is not valid UTF-8"`, `"GPU trace capture is not supported in this process"` |
 | Residency sets | device/queue selectors available | `"residency sets are unavailable on this device"`, `"queue residency sets unavailable"` |
 | Dispatch dimensions | all six nonzero (both `dispatch` and `dispatch_threads`) | `"threadgroup and grid dimensions must be nonzero"` |
@@ -1123,15 +1168,12 @@ match substrings like `"out of range"` or `"private"` if you must test one (as
 
 ## Exposed vs not exposed
 
-The README roadmap predates the current code: textures, samplers, heaps, events, argument
-buffers, residency sets, blit, capture, and `.metallib` loading are now implemented. Current
-status:
-
 | Capability | Status |
 | --- | --- |
 | System default device, name, unified memory, recommended working set | Exposed |
 | Device capabilities: `supports_family`, `argument_buffer_tier`, `max_buffer_length`, `current_allocated_size`, `supports_residency_sets` | Exposed |
-| Shared and private storage buffers, no-copy shared-host wrapping, byte + `f32` read/write, range checks, `storage_mode`, `contents_address` | Exposed (private buffers reject CPU access; use blit) |
+| Shared and private storage buffers, no-copy shared-host wrapping, byte + `u16` + `f32` read/write, range checks, `storage_mode`, `contents_address` | Exposed (private buffers reject CPU access; use blit) |
+| Per-library pipeline cache, batch binding, inline integer arrays, automatic 1D/2D grids | Exposed (`PipelineCache` is in memory only) |
 | Runtime MSL compilation from `str`, compile options (fast-math, MSL 3.0–4.1), functions, compute pipelines, `max_threads`, `thread_execution_width` | Exposed (MSL 4.x requires macOS 26+) |
 | Precompiled `.metallib` loading from file path or byte slice | Exposed (source cache not exposed) |
 | Command queue and command buffer variants (normal, unretained, descriptor), compute encoder, buffer/bytes binding, `dispatch` (threadgroups) and `dispatch_threads` (total threads), `set_threadgroup_memory_length`, resource usage (`use_buffer`/`use_texture`/`use_heap`), commit/wait/status/error, `wait_until_scheduled`, `gpu_time_ns` | Exposed (plus `gpu_time_ns` from `GPUStartTime`/`GPUEndTime`) |
@@ -1154,6 +1196,5 @@ status:
 | GPU counter sampling (`MTLCounterSampleBuffer`) | Not exposed; on this M5 only `timestamp`/`GPUTimestamp` exists and dispatch/blit boundary sampling is unsupported |
 | Async completion callbacks with arbitrary Blood closures | Not exposed (`add_completed_counter` only) |
 | `MTLSharedEventHandle` cross-process events | Not exposed |
-| C ABI (`--emit cdylib`) + Rust/Python bindings | Exposed: `capi/` (81 `blood_metal_*` exports + header), `bindings/python`, `bindings/rust` |
-| GEMV kernels and benchmark (`examples/gemv`: f32 float4/simd and Q4_G32 simd) | Exposed |
-| Quantized QMM/QMV library for real model formats (EXL3/EXLR8/FITQ/GGUF), attention/RoPE/KV cache, sampling kernels, shader source/pipeline cache | Not exposed |
+| C ABI (`--emit cdylib`) + Rust/Python bindings | Exposed: `capi/` (generated header), `bindings/python`, `bindings/rust` |
+| Application kernels and specialized data formats | Separate packages or examples |

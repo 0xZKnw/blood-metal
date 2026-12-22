@@ -35,10 +35,6 @@ priv fn take_error() -> Error needs { MetalSys } {
     Error { message: msg }
 }
 
-priv fn str_bytes(s: str) -> Vec<u8> {
-    std.bytes.of_str(s)
-}
-
 /// A system Metal device (`MTLCreateSystemDefaultDevice`).
 pub struct Device {
     handle: u64,
@@ -125,9 +121,8 @@ pub fn Device.new_queue(d: Device) -> Queue needs { MetalSys } fails { Error } {
 
 /// Compiles Metal Shading Language source at runtime.
 pub fn Device.new_library(d: Device, source: str) -> Library needs { MetalSys } fails { Error } {
-    let bytes: Vec<u8> = str_bytes(source)
     let handle: u64 = 0
-    let rc: i32 = MetalSys.bm_device_new_library(d.handle, bytes, mut handle)
+    let rc: i32 = MetalSys.bm_device_new_library(d.handle, source, mut handle)
     if rc != 0 {
         fail take_error()
     }
@@ -165,6 +160,19 @@ pub fn Buffer.read(b: Buffer, offset: u64, mut dst: [u8]) needs { MetalSys } fai
     }
 }
 
+/// Raw 16-bit words (including FP16/BF16 bit patterns). Offsets are in words.
+pub fn Buffer.write_u16(b: Buffer, elem_offset: u64, data: [u16]) needs { MetalSys } fails { Error } {
+    if MetalSys.bm_buffer_write_u16(b.handle, elem_offset, data) != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Buffer.read_u16(b: Buffer, elem_offset: u64, mut dst: [u16]) needs { MetalSys } fails { Error } {
+    if MetalSys.bm_buffer_read_u16(b.handle, elem_offset, mut dst) != 0 {
+        fail take_error()
+    }
+}
+
 pub fn Buffer.write_f32(b: Buffer, elem_offset: u64, data: [f32]) needs { MetalSys } fails { Error } {
     let rc: i32 = MetalSys.bm_buffer_write_f32(b.handle, elem_offset, data)
     if rc != 0 {
@@ -184,9 +192,8 @@ pub fn Buffer.close(move b: Buffer) needs { MetalSys } {
 }
 
 pub fn Library.new_function(lib: Library, name: str) -> Function needs { MetalSys } fails { Error } {
-    let bytes: Vec<u8> = str_bytes(name)
     let handle: u64 = 0
-    let rc: i32 = MetalSys.bm_library_new_function(lib.handle, bytes, mut handle)
+    let rc: i32 = MetalSys.bm_library_new_function(lib.handle, name, mut handle)
     if rc != 0 {
         fail take_error()
     }
@@ -301,6 +308,19 @@ pub fn Encoder.set_bytes(enc: Encoder, index: u64, data: [u8]) needs { MetalSys 
     }
 }
 
+/// Bind consecutive native-endian integer constants without packing a byte vector.
+pub fn Encoder.set_u32s(enc: Encoder, index: u64, data: [u32]) needs { MetalSys } fails { Error } {
+    if MetalSys.bm_encoder_set_u32s(enc.handle, index, data) != 0 {
+        fail take_error()
+    }
+}
+
+pub fn Encoder.set_u64s(enc: Encoder, index: u64, data: [u64]) needs { MetalSys } fails { Error } {
+    if MetalSys.bm_encoder_set_u64s(enc.handle, index, data) != 0 {
+        fail take_error()
+    }
+}
+
 pub fn Encoder.dispatch(
     enc: Encoder,
     gx: u64,
@@ -331,9 +351,8 @@ pub fn Encoder.close(move enc: Encoder) needs { MetalSys } {
 
 /// Loads a precompiled `.metallib` from disk.
 pub fn Device.new_library_from_file(d: Device, path: str) -> Library needs { MetalSys } fails { Error } {
-    let bytes: Vec<u8> = str_bytes(path)
     let handle: u64 = 0
-    let rc: i32 = MetalSys.bm_device_new_library_from_file(d.handle, bytes, mut handle)
+    let rc: i32 = MetalSys.bm_device_new_library_from_file(d.handle, path, mut handle)
     if rc != 0 {
         fail take_error()
     }
@@ -571,7 +590,7 @@ pub fn CommandBuffer.encode_wait_event(cb: CommandBuffer, e: SharedEvent, value:
 }
 
 
-// --- Trellis Metal parity additions ---------------------------------------------------------
+// --- Resource storage -----------------------------------------------------------------------
 
 @derive(Eq, Show, Copy)
 pub enum StorageMode {
@@ -723,9 +742,8 @@ pub fn CompileOptions.close(move o: CompileOptions) needs { MetalSys } {
 }
 
 pub fn Device.new_library_with_options(d: Device, source: str, options: CompileOptions) -> Library needs { MetalSys } fails { Error } {
-    let bytes: Vec<u8> = str_bytes(source)
     let handle: u64 = 0
-    let rc: i32 = MetalSys.bm_device_new_library_with_options(d.handle, bytes, options.handle, mut handle)
+    let rc: i32 = MetalSys.bm_device_new_library_with_options(d.handle, source, options.handle, mut handle)
     if rc != 0 {
         fail take_error()
     }
@@ -1131,14 +1149,18 @@ pub fn CommandBuffer.wait_until_scheduled(cb: CommandBuffer) needs { MetalSys } 
 /// Adds a Metal completion handler that increments the first u64 of `counter` (a shared 8-byte
 /// buffer, initially zero) once the command buffer completes.
 pub fn CommandBuffer.add_completed_counter(cb: CommandBuffer, counter: Buffer) needs { MetalSys } fails { Error } {
-    let addr: u64 = MetalSys.bm_buffer_contents_ptr(counter.handle)
-    if addr == 0 {
-        fail Error { message: "completion counter buffer has no CPU-visible contents" }
-    }
-    let rc: i32 = MetalSys.bm_cb_add_completed_counter(cb.handle, addr)
-    if rc != 0 {
+    if MetalSys.bm_cb_add_completed_buffer(cb.handle, counter.handle) != 0 {
         fail take_error()
     }
+}
+
+/// Atomic read of the first shared u64 while command completions may update it.
+pub fn Buffer.counter_value(b: Buffer) -> u64 needs { MetalSys } fails { Error } {
+    let value: u64 = 0
+    if MetalSys.bm_buffer_counter_value(b.handle, mut value) != 0 {
+        fail take_error()
+    }
+    value
 }
 
 /// Whether GPU trace capture to a document is supported in this process.
@@ -1148,8 +1170,7 @@ pub fn capture_supported() -> bool needs { MetalSys } {
 
 /// Starts a GPU trace capture for `d` to `path` (`.gputrace` document).
 pub fn start_capture(d: Device, path: str) needs { MetalSys } fails { Error } {
-    let bytes: Vec<u8> = str_bytes(path)
-    let rc: i32 = MetalSys.bm_device_start_capture(d.handle, bytes)
+    let rc: i32 = MetalSys.bm_device_start_capture(d.handle, path)
     if rc != 0 {
         fail take_error()
     }
@@ -1162,24 +1183,21 @@ pub fn stop_capture() needs { MetalSys } {
 // --- Profiling: labels, debug groups, signposts, kernel timing -----------------------------
 
 pub fn Queue.set_label(q: Queue, label: str) needs { MetalSys } fails { Error } {
-    let b: Vec<u8> = str_bytes(label)
-    let rc: i32 = MetalSys.bm_queue_set_label(q.handle, b)
+    let rc: i32 = MetalSys.bm_queue_set_label(q.handle, label)
     if rc != 0 {
         fail take_error()
     }
 }
 
 pub fn CommandBuffer.set_label(cb: CommandBuffer, label: str) needs { MetalSys } fails { Error } {
-    let b: Vec<u8> = str_bytes(label)
-    let rc: i32 = MetalSys.bm_cb_set_label(cb.handle, b)
+    let rc: i32 = MetalSys.bm_cb_set_label(cb.handle, label)
     if rc != 0 {
         fail take_error()
     }
 }
 
 pub fn CommandBuffer.push_debug_group(cb: CommandBuffer, label: str) needs { MetalSys } fails { Error } {
-    let b: Vec<u8> = str_bytes(label)
-    let rc: i32 = MetalSys.bm_cb_push_debug_group(cb.handle, b)
+    let rc: i32 = MetalSys.bm_cb_push_debug_group(cb.handle, label)
     if rc != 0 {
         fail take_error()
     }
@@ -1198,24 +1216,21 @@ pub fn CommandBuffer.kernel_time_ns(cb: CommandBuffer) -> u64 needs { MetalSys }
 }
 
 pub fn Encoder.set_label(enc: Encoder, label: str) needs { MetalSys } fails { Error } {
-    let b: Vec<u8> = str_bytes(label)
-    let rc: i32 = MetalSys.bm_encoder_set_label(enc.handle, b)
+    let rc: i32 = MetalSys.bm_encoder_set_label(enc.handle, label)
     if rc != 0 {
         fail take_error()
     }
 }
 
 pub fn Encoder.insert_debug_signpost(enc: Encoder, label: str) needs { MetalSys } fails { Error } {
-    let b: Vec<u8> = str_bytes(label)
-    let rc: i32 = MetalSys.bm_encoder_insert_debug_signpost(enc.handle, b)
+    let rc: i32 = MetalSys.bm_encoder_insert_debug_signpost(enc.handle, label)
     if rc != 0 {
         fail take_error()
     }
 }
 
 pub fn Encoder.push_debug_group(enc: Encoder, label: str) needs { MetalSys } fails { Error } {
-    let b: Vec<u8> = str_bytes(label)
-    let rc: i32 = MetalSys.bm_encoder_push_debug_group(enc.handle, b)
+    let rc: i32 = MetalSys.bm_encoder_push_debug_group(enc.handle, label)
     if rc != 0 {
         fail take_error()
     }
@@ -1229,24 +1244,21 @@ pub fn Encoder.pop_debug_group(enc: Encoder) needs { MetalSys } fails { Error } 
 }
 
 pub fn Blit.set_label(b: Blit, label: str) needs { MetalSys } fails { Error } {
-    let bytes: Vec<u8> = str_bytes(label)
-    let rc: i32 = MetalSys.bm_encoder_set_label(b.handle, bytes)
+    let rc: i32 = MetalSys.bm_encoder_set_label(b.handle, label)
     if rc != 0 {
         fail take_error()
     }
 }
 
 pub fn Blit.insert_debug_signpost(b: Blit, label: str) needs { MetalSys } fails { Error } {
-    let bytes: Vec<u8> = str_bytes(label)
-    let rc: i32 = MetalSys.bm_encoder_insert_debug_signpost(b.handle, bytes)
+    let rc: i32 = MetalSys.bm_encoder_insert_debug_signpost(b.handle, label)
     if rc != 0 {
         fail take_error()
     }
 }
 
 pub fn Blit.push_debug_group(b: Blit, label: str) needs { MetalSys } fails { Error } {
-    let bytes: Vec<u8> = str_bytes(label)
-    let rc: i32 = MetalSys.bm_encoder_push_debug_group(b.handle, bytes)
+    let rc: i32 = MetalSys.bm_encoder_push_debug_group(b.handle, label)
     if rc != 0 {
         fail take_error()
     }

@@ -551,6 +551,42 @@ priv fn bench_fma(
 
 // --- Launch / encoding overhead -------------------------------------------------------------
 
+// Host-side lookup only. Both variants use the same already-compiled library.
+priv fn bench_pipelines(dev: metal.Device, lib: metal.Library)
+    needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let cache = lib.new_pipeline_cache()?
+    defer cache.close()
+    let warm = cache.get("tiny_op")?
+    warm.close()
+    let before: Vec<u64> = []
+    let hits: Vec<u64> = []
+    let after: Vec<u64> = []
+    for i in 0..11u64 {
+        for pass in 0..3u64 {
+            let t0 = std.perf.now_ns()
+            for j in 0..32u64 {
+                if pass == 1 {
+                    let pipe = cache.get("tiny_op")?
+                    pipe.close()
+                } else {
+                    let f = lib.new_function("tiny_op")?
+                    defer f.close()
+                    let pipe = dev.new_pipeline(f)?
+                    pipe.close()
+                }
+            }
+            let ns = (std.perf.now_ns() - t0) / 32
+            if pass == 0 { before.push(ns) }
+            if pass == 1 { hits.push(ns) }
+            if pass == 2 { after.push(ns) }
+        }
+    }
+    before.sort()
+    hits.sort()
+    after.sort()
+    std.sys.Stdio.eprintln("pipeline setup (11 x 32, median ns): new ${before[5]} | cache hit ${hits[5]} | new ${after[5]}")
+}
+
 priv fn bench_launch(
     queue: metal.Queue,
     pipe: metal.Pipeline,
@@ -782,6 +818,7 @@ priv fn run() needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
     let pipe_fma = dev.new_pipeline(fn_fma)?
     let pipe_tiny = dev.new_pipeline(fn_tiny)?
     let pipe_fill = dev.new_pipeline(fn_fill)?
+    bench_pipelines(dev, lib)?
     let dev_name: str = dev.name()
     let unified: bool = dev.has_unified_memory()
     let working_set: u64 = dev.recommended_working_set()

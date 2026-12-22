@@ -10,6 +10,14 @@ blood build metal_capi --release --emit cdylib \
   -o capi/libbloodmetal.dylib
 ```
 
+Both bindings expose `Library.new_pipeline_cache()`, `PipelineCache.get(name)` and
+`count` (a property in Python, a method in Rust). Every `get` returns an owned
+pipeline. Batch contiguous slots with `Encoder.set_buffers(first, bindings)`,
+where bindings are `(buffer, byte_offset)` pairs. `set_u32s` and `set_u64s` pass
+inline integer arrays. `Buffer.write_u16` and `read_u16` use word offsets.
+Use `counter.counter_value()` for an atomic read after registering a shared buffer
+with `add_completed_counter`. Rebuild the dylib when updating the bindings.
+
 ## Python (`bindings/python`)
 
 Standard library only (`ctypes`). No build step and no third-party packages.

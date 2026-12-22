@@ -1,8 +1,29 @@
 # Performance & profiling
 
+## Pipeline setup and binding
+
+`make roofline` starts with an interleaved CPU benchmark on the runtime-compiled
+`tiny_op` shader. It times a fresh function and pipeline, a warm `PipelineCache.get`,
+then a fresh function and pipeline again. Each measurement includes closing the
+returned handles. The library stays compiled throughout. There are 11 rounds of 32
+operations per variant. On Apple M5, Blood 0.0.19, release mode:
+
+| Median time per operation | Fresh (before) | Cache hit | Fresh (after) |
+| --- | ---: | ---: | ---: |
+| Run 1 | 1,100 ns | 46 ns | 1,101 ns |
+| Run 2 | 1,145 ns | 50 ns | 1,139 ns |
+
+This measures repeated pipeline setup on the CPU. Initial shader compilation and
+GPU execution are outside the measurement. If the pipeline is already known,
+hold it across dispatches. For variable buffer lists use `set_buffers`; the
+`bind_grid` test enforces zero Blood heap allocations on successful batch binding
+and inline parameter encoding. Metal's own allocations are outside this budget.
+
+## Earlier v0.1.0 measurements
+
 Measured on **Apple M5** (10-core GPU, 10-core CPU 4P+6E, 24 GB unified memory, macOS 27.2, Blood 0.0.19, Metal 4 capable GPU) with `blood-metal v0.1.0`.
 
-> Context: this machine sometimes runs unrelated GPU workloads (Trellis model conversion/validation). All comparisons below were collected with **interleaved round-robin sampling** so competing load hits all variants equally, and we report both GPU medians and peaks (`min`). Treat medians on a busy machine as indicative and `min`/peak as the clean kernel signal.
+> This machine sometimes runs unrelated GPU workloads. The kernel tuning comparisons used interleaved round-robin sampling to reduce bias from competing work. We report both GPU medians and peaks (`min`).
 
 ## 1. Hardware roofline (`make roofline`)
 

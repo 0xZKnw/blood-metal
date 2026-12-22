@@ -149,7 +149,7 @@ int32_t bm_thing_write(uint64_t thing, uint64_t offset, const uint8_t *src, size
 
 ### Existing shim conventions for newer APIs
 
-The Trellis-parity bindings added several patterns worth copying when extending the shim:
+These bindings illustrate patterns worth copying when extending the shim:
 
 - **Storage mode codes and private CPU guards.** `BM_STORAGE_SHARED` (0) and
   `BM_STORAGE_PRIVATE` (1) live in `metal_shim.h`; `bm_storage_options()` maps them to
@@ -189,17 +189,11 @@ The Trellis-parity bindings added several patterns worth copying when extending 
   kernel's regular buffer index), and `ArgumentEncoder.set_argument_buffer` must run before the
   per-slot `set_buffer`/`set_texture`/`set_sampler` calls (Metal contract; not enforced by the
   shim).
-- **Asynchronous completion via a shared buffer address.** Objective-C blocks cannot capture
-  arbitrary Blood callbacks. `bm_cb_add_completed_counter(cb, counter_addr)` registers an
-  `addCompletedHandler:` block that captures the raw host address and does
-  `__atomic_fetch_add((uint64_t *)(uintptr_t)counter_addr, 1, __ATOMIC_SEQ_CST)`. The Blood
-  wrapper gets `counter_addr` from `bm_buffer_contents_ptr` and fails early with
-  `"completion counter buffer has no CPU-visible contents"` when it is `0` (private/invalid).
-  Because the block captures a raw address rather than a retaining reference, callers must
-  keep that shared buffer alive and open until the command buffer completes. For future async
-  hooks, expose a built-in atomic counter/flag on stable shared memory (and document the
-  lifetime) rather than trying to call a Blood closure from Objective-C; arbitrary callback
-  closures remain unexposed.
+- **Asynchronous completion via a shared buffer.** `bm_cb_add_completed_buffer` uses
+  `bm_buffer_check` to validate an eight-byte shared region, then captures the `MTLBuffer`
+  strongly in the completion block. `bm_buffer_counter_value` reads the counter atomically.
+  Keep the underlying host allocation alive when using no-copy storage. The legacy
+  raw-address function is retained for existing C callers.
 - **Blit encoders need an explicit end.** Any new encoder kind needs create (`[cb
   blitCommandEncoder]` / `[cb computeCommandEncoder]`), encode calls, and an `end` entry point
   wrapping `endEncoding` (`bm_blit_end` / `bm_encoder_end`). Without `Blit.end()` before
@@ -332,10 +326,8 @@ Follow the existing patterns:
   ```
   `take_error()` reads the thread-local message from `bm_last_error` into a 1024-byte buffer and
   builds `Error { message }`. Do not inspect or swallow the numeric code in Blood.
-- **Strings to slices:** `str_bytes(s)` (a private helper wrapping `std.bytes.of_str(s)`) turns
-  a `str` into `Vec<u8>`; passing the `Vec` where `[u8]` is expected borrows it as a slice (see
-  `Device.new_library`, `Device.new_library_from_file`, `Library.new_function`). A `str` itself
-  is not a slice and cannot be passed directly.
+- **Strings to slices:** Blood 0.0.19 borrows `str` as `[u8]` at a call site. Pass names,
+  paths and MSL source directly (see `Device.new_library`, `PipelineCache.get`).
 - **Input slices** (`[u8]`, `[f32]`, `[f32]` element counts) are passed straight through to the
   extern call, e.g. `MetalSys.bm_thing_write(t.handle, offset, data)`.
 - **Out slices** take `mut dst: [u8]` (or `mut dst: [f32]`) in the wrapper and pass `mut dst` to
@@ -351,8 +343,7 @@ Follow the existing patterns:
   `if retained { 1 } else { 0 }` (see `Queue.new_command_buffer_with_descriptor`,
   `CompileOptions.set_fast_math`).
 - **Wrapper-side checks and free functions:** wrappers may reject early before an extern call
-  when a raw address/precondition is required, using `fail Error { message: "..." }` (see
-  `CommandBuffer.add_completed_counter`). Namespace-level helpers such as `capture_supported`,
+  using `fail Error { message: "..." }` (see `Encoder.dispatch_2d`). Namespace-level helpers such as `capture_supported`,
   `start_capture`, and `stop_capture` are ordinary `pub fn` functions (not methods) that still
   declare `needs { MetalSys }`; when an extern returns a status but the wrapper has no error
   path (`bm_stop_capture`), ignore it with `let _ = MetalSys.bm_...(...)` and omit `fails`.
@@ -383,7 +374,7 @@ Tests live in namespace `metal` (unqualified `Device`, `Error`, ...), inside
 `provide { MetalSys } { ... }`, and may use `?`. Cover the happy path, at least one boundary
 check or error path, and close everything in reverse order. Cleanup must still run for the
 passing path; if you call `close` inside the `try` body, remember a caught failure skips it.
-`metal/metal_tests.blood` currently contains 15 tests.
+`metal/compute_tests.blood` shows `defer` cleanup and a success-only allocation budget.
 
 ```blood
 test "thing allocates, writes, and reads back" {
@@ -438,7 +429,7 @@ Run from the repository root on macOS with Blood 0.0.19 on `PATH`:
 
 ```sh
 make test                                # runs: blood test metal
-blood test metal                         # package tests (all metal/*_tests.blood; 15 currently)
+blood test metal                         # package tests (all metal/*_tests.blood)
 make example                             # runs: blood build vector_add.main -o vector_add
 blood build vector_add.main -o vector_add
 ./vector_add
@@ -452,9 +443,8 @@ CI (`.github/workflows`) runs `make test`, then `make example` and `./vector_add
 - **`needs`/`fails` syntax error.** Clause order is `needs { MetalSys } fails { Error }`. Both
   go before the body. A wrapper that declares `fails` must be called with `?` (or inside
   `try`/`catch`); a wrapper without `fails` must not use `?` on it.
-- **Cannot pass a `str` where `[u8]` is expected.** Convert with `std.bytes.of_str(s)` (the
-  private `str_bytes(s)` helper in `metal/metal.blood`) and pass the resulting `Vec<u8>`; a
-  `Vec<u8>` / `Vec<f32>` auto-borrows as a slice, as in `Device.new_library`.
+- **Allocation budgets.** Put `@budget(max_heap_allocs: 0)` on a test helper that exercises a
+  successful path. Applying it to a fallible public wrapper can trap on error message allocation.
 - **Out buffers.** For bytes, use `std.bytes.Bytes.zeroed(n).slice_mut(0, n)` for a mutable
   `[u8]` view, or a stack array (`let back: [u8; 64] = [0; 64]`) passed as `mut back`. `mut`
   is required at the call site for `mut` slice parameters (e.g. `buf.read_f32(0, mut got)?`).
@@ -512,21 +502,17 @@ CI (`.github/workflows`) runs `make test`, then `make example` and `./vector_add
 - **Argument buffer setup fails or kernel sees wrong fields.** `Device.new_argument_encoder`
   needs at least one descriptor (`"argument encoder requires at least one 20-byte descriptor
   entry"`) and Tier2 support. Call `encd.set_argument_buffer(argbuf, offset)?` **before**
-  `set_buffer`/`set_texture`/`set_sampler`, keep offsets `<= buffer.length()`
-  (`"argument buffer offset out of range"`), and bind the filled buffer with
+  `set_buffer`/`set_texture`/`set_sampler`. Use an aligned offset in shared storage with
+  at least `encoded_length()` bytes remaining. Bind the filled buffer with
   `enc.set_argument_buffer(argbuf, offset, buffer_index)?` (or `set_buffer`). Also declare
   referenced resources with `enc.use_buffer` / `use_texture` / `use_heap`; a `BufferPointer`
   descriptor's `index` must match the kernel struct `[[id(n)]]` layout. If a new descriptor
   field is added, update the 20-byte packing in `argument_descriptor_bytes` and the shim's
   decoding together.
-- **Completion counter stays 0 or crashes.** `add_completed_counter` needs a shared buffer
-  with CPU-visible contents of at least 8 bytes (zero the first `u64` first); private buffers
-  fail with `"completion counter buffer has no CPU-visible contents"`. Register it after
-  creating the command buffer and before `commit`. The Metal completion block captures the raw
-  contents address and atomically increments the first `u64` on completion, so keep the
-  buffer alive and open until the command buffer completes; closing it early leaves a dangling
-  address. Poll after `wait()` or in a bounded loop (as the tests do). Arbitrary Blood
-  callback closures are not exposed.
+- **Completion counter stays 0.** `add_completed_counter` needs a shared buffer
+  with CPU-visible contents of at least 8 bytes. Zero the first `u64`, register before
+  `commit`, then call `counter_value()` for an atomic read. The block retains the buffer.
+  No-copy memory is still caller-owned.
 - **Residency set failures.** Check `dev.supports_residency_sets()` before creating one. Use
   the order add buffers -> `commit()` -> `request_residency()` -> queue
   `add_residency_set()`/`remove_residency_set()` -> `end_residency()` -> `close()`; keep added

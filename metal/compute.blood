@@ -1,0 +1,79 @@
+namespace metal
+
+/// In-memory cache scoped to one compiled library. Close the cache and each
+/// returned pipeline independently. Failed lookups do not create entries.
+pub struct PipelineCache {
+    handle: u64,
+}
+
+pub fn Library.new_pipeline_cache(lib: Library) -> PipelineCache needs { MetalSys } fails { Error } {
+    let handle = 0u64
+    if MetalSys.bm_library_new_pipeline_cache(lib.handle, mut handle) != 0 {
+        fail take_error()
+    }
+    PipelineCache { handle }
+}
+
+pub fn PipelineCache.get(cache: PipelineCache, name: str) -> Pipeline needs { MetalSys } fails { Error } {
+    let handle = 0u64
+    if MetalSys.bm_pipeline_cache_get(cache.handle, name, mut handle) != 0 {
+        fail take_error()
+    }
+    Pipeline { handle }
+}
+
+pub fn PipelineCache.count(cache: PipelineCache) -> u64 needs { MetalSys } {
+    MetalSys.bm_pipeline_cache_count(cache.handle)
+}
+
+pub fn PipelineCache.close(move cache: PipelineCache) needs { MetalSys } {
+    MetalSys.bm_release(cache.handle)
+}
+
+/// A borrowed buffer and byte offset for Encoder.set_buffers.
+pub struct BufferBinding {
+    buffer: view Buffer,
+    offset: u64,
+}
+
+pub fn Buffer.at(b: Buffer, offset: u64) -> BufferBinding {
+    BufferBinding { buffer: b, offset }
+}
+
+/// Bind consecutive slots in a single Metal call, validating all offsets first.
+pub fn Encoder.set_buffers(enc: Encoder, first: u64, bindings: [BufferBinding]) needs { MetalSys } fails { Error } {
+    if bindings.len() > 31 {
+        fail Error { message: "expected at most 31 buffer bindings" }
+    }
+    let pairs: [u64; 62] = [0; 62]
+    for i in 0..bindings.len() {
+        pairs[2 * i] = bindings[i].buffer.handle
+        pairs[2 * i + 1] = bindings[i].offset
+    }
+    if MetalSys.bm_encoder_set_buffers(enc.handle, first, pairs[0..(2 * bindings.len())]) != 0 {
+        fail take_error()
+    }
+}
+
+/// Bind the pipeline and launch exactly `count` independent threads.
+pub fn Encoder.dispatch_1d(enc: Encoder, p: Pipeline, count: u64) needs { MetalSys } fails { Error } {
+    enc.dispatch_2d(p, count, 1)?
+}
+
+/// For independent grid points (non-uniform edge groups). Kernels that
+/// require a fixed threadgroup shape should use dispatch or dispatch_threads.
+pub fn Encoder.dispatch_2d(enc: Encoder, p: Pipeline, width: u64, height: u64) needs { MetalSys } fails { Error } {
+    if width == 0 || height == 0 || width > 4294967295u64 || height > 4294967295u64 {
+        fail Error { message: "grid dimensions must fit positive u32 values" }
+    }
+    let limit = p.max_threads()
+    let budget = if limit < 256 { limit } else { 256u64 }
+    let row = if height == 1 { budget } else { p.thread_execution_width() }
+    if row == 0 || row > budget {
+        fail Error { message: "invalid compute pipeline thread limits" }
+    }
+    let tx = if width < row { width } else { row }
+    let ty = if height < budget / tx { height } else { budget / tx }
+    enc.set_pipeline(p)?
+    enc.dispatch_threads(width, height, 1, tx, ty, 1)?
+}

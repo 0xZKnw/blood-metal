@@ -1,41 +1,65 @@
 # blood-metal
 
-Apple Metal compute bindings for [Blood](https://blood-lang.org) — typed Blood wrappers, a narrow handle-based C ABI over Objective-C, zero `unsafe` in Blood, runtime and precompiled MSL kernels, blit/private buffers, argument buffers, residency sets, events, capture, plus a GEMV benchmark.
+General-purpose [Apple Metal](https://developer.apple.com/metal/) compute bindings for [Blood](https://blood-lang.org) on Apple Silicon. Compile a shader, bind buffers or textures, and run GPU work from Blood, C, Python or Rust.
 
-Blood 0.0.19 just landed. `blood-metal` v0.1.0 is the Metal foundation for a native Blood inference stack (quantized GEMV/QMM, attention, sampling) and other GPU work on Apple Silicon.
+The `metal` package handles compute, transfers, synchronization and profiling. Image filters, simulations, numerical kernels and other application code can share this layer and keep their own shaders and data formats in separate packages. Rendering and presentation are outside the current API.
+
+[API reference](docs/api.md) · [Runnable example](examples/vector_add/main.blood) · [Profiling](docs/performance.md) · [Python and Rust](bindings/README.md)
+
+## Use it in a Blood project
+
+With Blood 0.0.19, copy this repository’s `metal/` directory into your workspace root and add `"metal"` to the `members` in `workspace.blood`. In the consuming package's `package.blood`, include:
+
+```blood
+deps: [Dep { name: "metal", allow_ffi: true }]
+```
+
+In a function with `needs { metal.MetalSys } fails { metal.Error }`, the following adds two 1024-element vectors using the [example shader](examples/vector_add/main.blood). Supply the service with `provide { metal.MetalSys }` at the entry point. Register cleanup immediately with `defer` so errors also release resources.
 
 ```blood
 let dev = metal.Device.system_default()?
+defer dev.close()
 let queue = dev.new_queue()?
-let lib = dev.new_library(MSL_SOURCE)?
-let kernel = lib.new_function("add_f32")?
-let pipe = dev.new_pipeline(kernel)?
+defer queue.close()
+let lib = dev.new_library(ADD_MSL)?
+defer lib.close()
+let cache = lib.new_pipeline_cache()?
+defer cache.close()
+let pipe = cache.get("add_f32")?
+defer pipe.close()
 
 let a = dev.new_buffer(1024 * 4)?
+defer a.close()
 let b = dev.new_buffer(1024 * 4)?
+defer b.close()
 let out = dev.new_buffer(1024 * 4)?
+defer out.close()
 a.write_f32(0, xs)?
 b.write_f32(0, ys)?
 
 let cb = queue.new_command_buffer()?
+defer cb.close()
 let enc = cb.compute_encoder()?
-enc.set_pipeline(pipe)?
-enc.set_buffer(0, a, 0)?
-enc.set_buffer(1, b, 0)?
-enc.set_buffer(2, out, 0)?
-enc.dispatch(16, 1, 1, 64, 1, 1)?
+defer enc.close()
+enc.set_buffers(0, [a.at(0), b.at(0), out.at(0)])?
+enc.dispatch_1d(pipe, 1024)?
 enc.end()?
 cb.commit()?
 cb.wait()?
+let result: [f32; 1024] = [0.0; 1024]
+out.read_f32(0, mut result)?
 ```
 
-## Features (v0.1.0 — Metal parity + performance pass)
+Use `dispatch_2d(pipe, width, height)` for independent pixels. For kernels that share threadgroup memory or rely on a specific group shape, choose `set_pipeline` and explicit `dispatch` or `dispatch_threads` instead.
+
+## Features
 
 - **Device**: system default, name, unified memory, working set; `supports_family` (Apple1–11, Mac2, Common1–3, Metal3/4), `argument_buffer_tier`, `max_buffer_length`, `current_allocated_size`, `supports_residency_sets`
-- **Buffers**: shared + **private** storage (`StorageMode`), no-copy host-memory wrapper, `contents_address()` (0 for private), raw `[u8]`/`[f32]` read/write with range checks; CPU access to private buffers rejected cleanly
+- **Buffers**: shared and private storage, no-copy host-memory wrapper, `contents_address()` (0 for private), checked `[u8]`, `[u16]` and `[f32]` transfers
 - **Heaps**: shared or private `MTLHeap`, sub-allocated buffers, size/used/max-available queries
 - **Shaders / pipelines**: runtime MSL source with default options or **`CompileOptions`** (`set_fast_math(false)`, `LanguageVersion.V3_0..V4_1` incl. MSL 4.0/4.1); precompiled `.metallib` from file or bytes; `thread_execution_width()` + `max_threads()`
-- **Command encoding**: compute encoders; `dispatch` (threadgroups) and **`dispatch_threads`** (non-uniform grid); `set_threadgroup_memory_length`; `use_buffer` / `use_texture` / `use_heap`; `set_bytes`; textures/samplers; `set_argument_buffer`
+- **Pipeline reuse**: optional per-library `PipelineCache`. Each lookup returns an independently owned pipeline. Reuse an existing pipeline handle in tight loops.
+- **Command encoding**: compute encoders, automatic 1D/2D or explicit 3D dispatch, `set_buffers` with byte offsets, `set_bytes` / `set_u32s` / `set_u64s`, dynamic threadgroup memory, resource usage, textures, samplers and argument buffers
 - **Blit encoder**: `fill_buffer`, `copy_buffer`, `copy_buffer_to_texture`, `copy_texture_to_buffer`, `end`
 - **Argument buffers**: typed `ArgumentDescriptor` (`BufferPointer`/`Texture`/`Sampler`), `ArgumentEncoder` (`encoded_length`, `alignment`, `set_argument_buffer`, `set_buffer`, `set_texture`, `set_sampler`)
 - **Residency sets**: create, add buffers, commit, request/end residency, allocation count, queue add/remove
@@ -63,28 +87,27 @@ export PATH="$HOME/.blood/bin:$PATH"
 ## Build, run, test
 
 ```sh
-make test              # blood test metal — 15 tests
+make test              # blood test metal
 make example           # builds ./vector_add
 ./vector_add
 make gemv              # builds ./gemv_bench (release)
 ./gemv_bench
-make roofline          # builds and runs the M5 roofline / launch-overhead probe
+make roofline          # pipeline cache, bandwidth, compute and launch-overhead probes
 make precompiled       # builds add.metallib, loads from file and bytes
 make capi              # builds capi/libbloodmetal.dylib + header
 make bindings-test     # Python ctypes + Rust smoke tests against the cdylib
 ```
 
-The 15 tests cover: device/caps, runtime kernel, ranges + compile errors, heap (shared + private), texture upload + kernel sampling, `set_bytes` + shared events, storage modes/private guard/no-copy alias, compile options + MSL 3.2/4.0 probe + pipeline width, blit fill/copy + private buffer round trip, texture blit + private texture guard + new formats, `dispatch_threads` + threadgroup memory + resource usage, argument-buffer kernel, MTLEvent cross-queue + completion handler + queue descriptors + residency set, capture (when supported; try `MTL_CAPTURE_ENABLED=1`), and labels/debug groups/signposts + `kernel_time_ns` + a `@budget(max_heap_allocs: 0)` zero-allocation hot encode path.
-
-## Metal parity with Trellis
-
-Audited against `trellis` (`native/src`, `native/ffi`, `native/shaders`): the direct-Metal primitives used by Trellis are now exposed — blit fill/copy, private storage, compile options (`fast_math=false`, MSL 4.0), `thread_execution_width`, `dispatchThreads`, threadgroup memory, `useResource`/`useHeap`, argument buffers/encoders, `MTLResidencySet`, `MTLEvent`/`MTLSharedEvent`, completion handlers/descriptors, device capabilities, capture, texture/buffer blit.
-
-Still out of scope for this library (higher-level or different layers): render pipelines/encoders, indirect command buffers, binary/dynamic archives, Metal 4 (`MTL4*`) command APIs, arbitrary Blood closure completion handlers, `MTLSharedEventHandle` cross-process events, MLX binding, tokenizer/Jinja/server/UI. See [`docs/api.md`](docs/api.md) for the exact surface.
+The tests cover resource lifetimes, range checks, compute and blit results, partial threadgroups, pipeline caching, asynchronous work and allocation budgets. GPU capture depends on process support (`MTL_CAPTURE_ENABLED=1`).
 
 ## Benchmarks
 
-All numbers on **Apple M5** (10-core GPU, 10-core CPU, 24 GB unified memory, macOS 27.2, Blood 0.0.19). This machine occasionally runs unrelated GPU workloads (Trellis model conversion/validation); the tuning race below uses **interleaved round-robin sampling** so competing load hits every variant equally, and both GPU medians and peaks (`min`) are reported. Use `min`/peak for clean kernel throughput. Full methodology and profiling notes: [`docs/performance.md`](docs/performance.md).
+`make roofline` measures host setup separately from GPU execution. On an Apple M5, a warm `cache.get("tiny_op")` and release took **46–50 ns** per lookup. Recreating the function and pipeline from the same compiled library took **1.10–1.15 µs**. These are CPU medians across two runs of 11 batches × 32 lookups each. See [performance notes](docs/performance.md) for the methodology.
+
+<details>
+<summary>Historical v0.1.0 measurements: bandwidth, dispatch, matrix-vector kernels and CPU comparisons</summary>
+
+Apple M5, 10-core GPU, 10-core CPU, 24 GB unified memory, macOS 27.2, Blood 0.0.19. The tuning race below used interleaved round-robin sampling.
 
 ### 1. Hardware roofline (`make roofline`)
 
@@ -187,6 +210,8 @@ JSON benchmark: `std.json` vs `serde_json` 1.0.230 + jemalloc on `serde-rs/json-
 | Toolchain size | **212 MB** | ~1.1 GB |
 
 
+</details>
+
 ## Layout
 
 ```
@@ -197,7 +222,8 @@ metal/
   metal.blood            typed wrappers (Device, Buffer, Queue, Library, Function, Pipeline,
                          CommandBuffer, Encoder, Blit, Texture, Sampler, Heap, Event, SharedEvent,
                          CompileOptions, ArgumentEncoder, ResidencySet, Status, Error, ...)
-  metal_tests.blood      15 tests (incl. @budget zero-alloc hot encode, labels/kernel timing)
+  compute.blood          pipeline cache, batch binding and automatic grid helpers
+  *_tests.blood          device tests, error paths and allocation budgets
   shim/metal_shim.h      handle-based C ABI (bm_*)
   shim/metal_shim.m      Objective-C implementation (-fobjc-arc)
 capi/                    @export C ABI (blood_metal_*), generated include/blood_metal.h, README
@@ -229,22 +255,18 @@ Handles are opaque `u64`; functions return an `i32` status (`0` ok, `1` no devic
 ## Design
 
 - **C ABI boundary**: every Metal call crosses a `bm_*` C function. Handles are opaque `u64` tokens (`__bridge_retained`); `close(move x)` calls `bm_release` (`__bridge_transfer`). Blood never touches a raw pointer or Objective-C object.
-- **Errors**: thread-local message in the shim; wrappers turn a non-zero status into `metal.Error { message }`. Failing calls never abort.
-- **Slices**: Blood `[u8]` / `[f32]` map to `(ptr, len)` and are checked before `memcpy`/Metal calls. Hot-path calls are allocation-free.
-- **Async completion**: `add_completed_counter` targets a shared buffer address because Blood has no closure-to-Metal-block bridge yet.
+- **Errors**: wrappers turn nonzero shim statuses into `metal.Error { message }`. Follow Metal's encoder lifecycle and shader layout rules; Metal validation can terminate a process that violates them.
+- **Slices**: typed slices cross the ABI as `(ptr, len)`. Shader sources, names and labels borrow UTF-8 bytes directly from Blood strings.
+- **Async completion**: `add_completed_counter` retains a shared buffer through completion. Poll its first `u64` with `counter_value()`.
 
 ## Roadmap
 
 - [ ] Render pipelines/encoders, depth-stencil, Metal layers (for GPU UI)
-- [ ] Indirect command buffers, binary archives, dynamic libraries, Metal 4 (`MTL4*`) command APIs
+- [ ] Indirect command buffers, binary archives and dynamic libraries
 - [ ] Arbitrary completion callbacks (Blood `@c_fn` → Metal block bridge), `MTLSharedEventHandle`
-- [ ] Shader source cache and on-disk pipeline cache
 - [ ] Metal 4 (`MTL4*`) command path + `MTL4CounterHeap` per-kernel timestamps (this M5 lacks dispatch-boundary counter sampling)
-- [ ] Binary archives / compute pipeline cache and shader source cache (startup latency)
-- [ ] Quantized QMM/QMV library: EXL3 / EXLR8 / FITQ / GGUF formats, tiled kernels, attention/RoPE/RMSNorm/KV cache
-- [ ] Sampling kernels (top-k/top-p/min-p) and constrained-decoding integration (`pkg/grammar`)
-- [ ] Streaming/cold GEMV benchmark beyond SLC and larger batch/prefill kernels
-- [ ] WASM/WebGPU story for cross-platform demos
+- [ ] Persistent shader and pipeline caches for startup latency
+- [ ] Texture regions, mipmaps, arrays and 3D textures
 
 ## License
 

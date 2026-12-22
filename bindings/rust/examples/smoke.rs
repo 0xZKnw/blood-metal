@@ -150,6 +150,15 @@ fn run() -> blood_metal::Result<()> {
     let library = dev.new_library(ADD_MSL)?;
     let function = library.function("add_f32")?;
     let pipeline = dev.new_pipeline(&function)?;
+    let cache = library.new_pipeline_cache()?;
+    assert_eq!(
+        cache.get("add_f32")?.handle(),
+        cache.get("add_f32")?.handle()
+    );
+    assert_eq!(cache.count(), 1);
+    let words = dev.new_buffer(6)?;
+    words.write_u16(1, &[32768, 65535])?;
+    assert_eq!(words.read_u16(1, 2)?, [32768, 65535]);
     let max_threads = pipeline.max_threads();
     println!("pipeline max threads per threadgroup: {max_threads}");
     assert!(max_threads >= 64);
@@ -164,9 +173,7 @@ fn run() -> blood_metal::Result<()> {
     let cb = queue.new_command_buffer()?;
     let enc = cb.compute_encoder()?;
     enc.set_pipeline(&pipeline)?;
-    enc.set_buffer(0, &buf_a, 0)?;
-    enc.set_buffer(1, &buf_b, 0)?;
-    enc.set_buffer(2, &buf_out, 0)?;
+    enc.set_buffers(0, &[(&buf_a, 0), (&buf_b, 0), (&buf_out, 0)])?;
     enc.dispatch(16, 1, 1, 64, 1, 1)?;
     enc.end()?;
     cb.commit()?;
@@ -452,10 +459,7 @@ fn run() -> blood_metal::Result<()> {
         let start = Instant::now();
         let mut count = 0u64;
         while start.elapsed() < Duration::from_secs(2) {
-            let raw = counter.read(0, 8)?;
-            count = u64::from_le_bytes([
-                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-            ]);
+            count = counter.counter_value()?;
             if count != 0 {
                 break;
             }

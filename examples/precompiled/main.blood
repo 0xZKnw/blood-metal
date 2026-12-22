@@ -84,7 +84,7 @@ priv fn run() needs { metal.MetalSys, std.sys.Fs, std.sys.Stdio } fails { metal.
     let dev_name = dev.name()
     std.sys.Stdio.eprintln("device: $dev_name, library: $LIB_PATH")
 
-    // 1. Load the precompiled .metallib straight from disk (newLibraryWithFile:).
+    // 1. Load the precompiled .metallib straight from disk (newLibraryWithURL:).
     let lib_file = dev.new_library_from_file(LIB_PATH)?
     run_add(dev, queue, lib_file, "new_library_from_file")?
     lib_file.close()

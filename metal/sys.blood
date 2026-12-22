@@ -18,11 +18,16 @@ pub shareable extern service MetalSys {
     priv fn bm_device_new_library_from_bytes(device: u64, data: [u8], mut out_library: u64) -> i32 = "bm_device_new_library_from_bytes";
     priv fn bm_library_new_function(library: u64, name: [u8], mut out_function: u64) -> i32 = "bm_library_new_function";
     priv fn bm_device_new_pipeline(device: u64, function: u64, mut out_pipeline: u64) -> i32 = "bm_device_new_pipeline";
+    priv fn bm_library_new_pipeline_cache(library: u64, mut out_cache: u64) -> i32 = "bm_library_new_pipeline_cache";
+    priv fn bm_pipeline_cache_get(cache: u64, name: [u8], mut out_pipeline: u64) -> i32 = "bm_pipeline_cache_get";
+    priv fn bm_pipeline_cache_count(cache: u64) -> u64 = "bm_pipeline_cache_count";
     priv fn bm_pipeline_max_threads(pipeline: u64) -> u64 = "bm_pipeline_max_threads";
 
     priv fn bm_buffer_length(buffer: u64) -> u64 = "bm_buffer_length";
     priv fn bm_buffer_write(buffer: u64, offset: u64, src: [u8]) -> i32 = "bm_buffer_write";
     priv fn bm_buffer_read(buffer: u64, offset: u64, mut dst: [u8]) -> i32 = "bm_buffer_read";
+    priv fn bm_buffer_write_u16(buffer: u64, elem_offset: u64, src: [u16]) -> i32 = "bm_buffer_write_u16";
+    priv fn bm_buffer_read_u16(buffer: u64, elem_offset: u64, mut dst: [u16]) -> i32 = "bm_buffer_read_u16";
     priv fn bm_buffer_write_f32(buffer: u64, elem_offset: u64, src: [f32]) -> i32 = "bm_buffer_write_f32";
     priv fn bm_buffer_read_f32(buffer: u64, elem_offset: u64, mut dst: [f32]) -> i32 = "bm_buffer_read_f32";
 
@@ -54,7 +59,10 @@ pub shareable extern service MetalSys {
     priv fn bm_cb_new_compute_encoder(cb: u64, mut out_encoder: u64) -> i32 = "bm_cb_new_compute_encoder";
     priv fn bm_encoder_set_pipeline(encoder: u64, pipeline: u64) -> i32 = "bm_encoder_set_pipeline";
     priv fn bm_encoder_set_buffer(encoder: u64, index: u64, buffer: u64, offset: u64) -> i32 = "bm_encoder_set_buffer";
+    priv fn bm_encoder_set_buffers(encoder: u64, first: u64, pairs: [u64]) -> i32 = "bm_encoder_set_buffers";
     priv fn bm_encoder_set_bytes(encoder: u64, index: u64, src: [u8]) -> i32 = "bm_encoder_set_bytes";
+    priv fn bm_encoder_set_u32s(encoder: u64, index: u64, src: [u32]) -> i32 = "bm_encoder_set_u32s";
+    priv fn bm_encoder_set_u64s(encoder: u64, index: u64, src: [u64]) -> i32 = "bm_encoder_set_u64s";
     priv fn bm_encoder_dispatch(
         encoder: u64,
         gx: u64,
@@ -129,7 +137,8 @@ pub shareable extern service MetalSys {
     priv fn bm_blit_end(blit: u64) -> i32 = "bm_blit_end";
 
     priv fn bm_cb_wait_until_scheduled(cb: u64) -> i32 = "bm_cb_wait_until_scheduled";
-    priv fn bm_cb_add_completed_counter(cb: u64, counter_addr: u64) -> i32 = "bm_cb_add_completed_counter";
+    priv fn bm_cb_add_completed_buffer(cb: u64, buffer: u64) -> i32 = "bm_cb_add_completed_buffer";
+    priv fn bm_buffer_counter_value(buffer: u64, mut out_value: u64) -> i32 = "bm_buffer_counter_value";
 
     priv fn bm_queue_set_label(queue: u64, label: [u8]) -> i32 = "bm_queue_set_label";
     priv fn bm_cb_set_label(cb: u64, label: [u8]) -> i32 = "bm_cb_set_label";

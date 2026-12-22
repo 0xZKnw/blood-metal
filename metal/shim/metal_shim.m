@@ -383,9 +383,9 @@ int32_t bm_device_new_library_from_file(uint64_t device, const uint8_t *path, si
             return BM_ERR_INVALID;
         }
         NSError *err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithFile:p error:&err];
+        id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&err];
         if (lib == nil) {
-            bm_set_nserror(err, "newLibraryWithFile failed");
+            bm_set_nserror(err, "newLibraryWithURL failed");
             return BM_ERR_COMPILE;
         }
         *out_library = bm_keep(lib);
@@ -479,6 +479,80 @@ int32_t bm_device_new_pipeline(uint64_t device, uint64_t function, uint64_t *out
     return BM_OK;
 }
 
+// An explicit cache isolates libraries with identically named functions. It
+// owns the library and one reference per compiled pipeline until release.
+@interface BMPipelineCache : NSObject
+@property(nonatomic, strong) id<MTLLibrary> library;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *states;
+@end
+@implementation BMPipelineCache
+@end
+
+int32_t bm_library_new_pipeline_cache(uint64_t library, uint64_t *out_cache) {
+    if (!out_cache) {
+        bm_set_error("bm_library_new_pipeline_cache: null out_cache");
+        return BM_ERR_INVALID;
+    }
+    *out_cache = 0;
+    if (!library) {
+        bm_set_error("invalid library handle");
+        return BM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        BMPipelineCache *cache = [BMPipelineCache new];
+        cache.library = (__bridge id<MTLLibrary>)(void *)(uintptr_t)library;
+        cache.states = [NSMutableDictionary new];
+        *out_cache = bm_keep(cache);
+    }
+    return BM_OK;
+}
+
+int32_t bm_pipeline_cache_get(uint64_t handle, const uint8_t *name, size_t name_len, uint64_t *out_pipeline) {
+    if (!out_pipeline) {
+        bm_set_error("bm_pipeline_cache_get: null out_pipeline");
+        return BM_ERR_INVALID;
+    }
+    *out_pipeline = 0;
+    if (!handle || !name || !name_len) {
+        bm_set_error("invalid pipeline cache or empty function name");
+        return BM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        BMPipelineCache *cache = (__bridge BMPipelineCache *)(void *)(uintptr_t)handle;
+        NSString *key = [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding];
+        if (!key) {
+            bm_set_error("function name is not valid UTF-8");
+            return BM_ERR_INVALID;
+        }
+        @synchronized(cache) {
+            id<MTLComputePipelineState> state = cache.states[key];
+            if (!state) {
+                id<MTLFunction> fn = [cache.library newFunctionWithName:key];
+                if (!fn) {
+                    bm_set_error("Metal function not found in library");
+                    return BM_ERR_API;
+                }
+                NSError *err = nil;
+                state = [cache.library.device newComputePipelineStateWithFunction:fn error:&err];
+                if (!state) {
+                    bm_set_nserror(err, "newComputePipelineStateWithFunction failed");
+                    return BM_ERR_COMPILE;
+                }
+                cache.states[key] = state;
+            }
+            *out_pipeline = bm_keep(state);
+        }
+    }
+    return BM_OK;
+}
+
+uint64_t bm_pipeline_cache_count(uint64_t handle) {
+    BMPipelineCache *cache = (__bridge BMPipelineCache *)(void *)(uintptr_t)handle;
+    @synchronized(cache) {
+        return cache.states.count;
+    }
+}
+
 uint64_t bm_pipeline_max_threads(uint64_t pipeline) {
     id<MTLComputePipelineState> pipe = (__bridge id<MTLComputePipelineState>)(void *)(uintptr_t)pipeline;
     if (pipe == nil) return 0;
@@ -548,6 +622,22 @@ int32_t bm_buffer_read(uint64_t buffer, uint64_t offset, uint8_t *dst, size_t le
         memcpy(dst, (const uint8_t *)[buf contents] + offset, len);
     }
     return BM_OK;
+}
+
+int32_t bm_buffer_write_u16(uint64_t buffer, uint64_t elem_offset, const uint16_t *src, size_t count) {
+    if (elem_offset > UINT64_MAX / sizeof(*src) || count > SIZE_MAX / sizeof(*src)) {
+        bm_set_error("bm_buffer_write_u16: element offset or count overflow");
+        return BM_ERR_RANGE;
+    }
+    return bm_buffer_write(buffer, elem_offset * sizeof(*src), (const uint8_t *)src, count * sizeof(*src));
+}
+
+int32_t bm_buffer_read_u16(uint64_t buffer, uint64_t elem_offset, uint16_t *dst, size_t count) {
+    if (elem_offset > UINT64_MAX / sizeof(*dst) || count > SIZE_MAX / sizeof(*dst)) {
+        bm_set_error("bm_buffer_read_u16: element offset or count overflow");
+        return BM_ERR_RANGE;
+    }
+    return bm_buffer_read(buffer, elem_offset * sizeof(*dst), (uint8_t *)dst, count * sizeof(*dst));
 }
 
 int32_t bm_buffer_write_f32(uint64_t buffer, uint64_t elem_offset, const float *src, size_t count) {
@@ -720,6 +810,38 @@ int32_t bm_encoder_set_buffer(uint64_t encoder, uint64_t index, uint64_t buffer,
     return BM_OK;
 }
 
+int32_t bm_encoder_set_buffers(uint64_t encoder, uint64_t first, const uint64_t *pairs, size_t count) {
+    if (!count || count % 2 || first >= 31 || count / 2 > 31 - first) {
+        bm_set_error("expected buffer/offset pairs within slots 0..30");
+        return BM_ERR_RANGE;
+    }
+    if (!encoder || !pairs) {
+        bm_set_error("invalid encoder or null bindings");
+        return BM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)(void *)(uintptr_t)encoder;
+        // Borrow live handles for this synchronous call. Validate the entire
+        // range before changing any slot, without retaining each buffer.
+        __unsafe_unretained id<MTLBuffer> buffers[31];
+        NSUInteger offsets[31];
+        for (size_t i = 0; i < count / 2; ++i) {
+            buffers[i] = (__bridge id<MTLBuffer>)(void *)(uintptr_t)pairs[2 * i];
+            offsets[i] = pairs[2 * i + 1];
+            if (!buffers[i]) {
+                bm_set_error("invalid buffer handle");
+                return BM_ERR_INVALID;
+            }
+            if (offsets[i] >= buffers[i].length) {
+                bm_set_error("buffer offset out of range");
+                return BM_ERR_RANGE;
+            }
+        }
+        [enc setBuffers:buffers offsets:offsets withRange:NSMakeRange(first, count / 2)];
+    }
+    return BM_OK;
+}
+
 int32_t bm_encoder_set_bytes(uint64_t encoder, uint64_t index, const uint8_t *src, size_t len) {
     if (src == NULL && len > 0) {
         bm_set_error("bm_encoder_set_bytes: null source");
@@ -742,6 +864,22 @@ int32_t bm_encoder_set_bytes(uint64_t encoder, uint64_t index, const uint8_t *sr
         [enc setBytes:src length:len atIndex:(NSUInteger)index];
     }
     return BM_OK;
+}
+
+int32_t bm_encoder_set_u32s(uint64_t encoder, uint64_t index, const uint32_t *src, size_t count) {
+    if (!count || count > 4096 / sizeof(*src)) {
+        bm_set_error("set_u32s requires 1..1024 elements");
+        return BM_ERR_RANGE;
+    }
+    return bm_encoder_set_bytes(encoder, index, (const uint8_t *)src, count * sizeof(*src));
+}
+
+int32_t bm_encoder_set_u64s(uint64_t encoder, uint64_t index, const uint64_t *src, size_t count) {
+    if (!count || count > 4096 / sizeof(*src)) {
+        bm_set_error("set_u64s requires 1..512 elements");
+        return BM_ERR_RANGE;
+    }
+    return bm_encoder_set_bytes(encoder, index, (const uint8_t *)src, count * sizeof(*src));
 }
 
 int32_t bm_encoder_dispatch(
@@ -1591,8 +1729,16 @@ int32_t bm_argument_encoder_set_argument_buffer(uint64_t encoder, uint64_t buffe
             bm_set_error("invalid argument encoder or buffer handle");
             return BM_ERR_INVALID;
         }
-        if (offset > (uint64_t)[buf length]) {
+        if (buf.storageMode == MTLStorageModePrivate) {
+            bm_set_error("argument encoder cannot write private storage");
+            return BM_ERR_API;
+        }
+        if (offset > buf.length || enc.encodedLength > buf.length - offset) {
             bm_set_error("argument buffer offset out of range");
+            return BM_ERR_RANGE;
+        }
+        if (enc.alignment && offset % enc.alignment) {
+            bm_set_error("argument buffer offset is misaligned");
             return BM_ERR_RANGE;
         }
         [enc setArgumentBuffer:buf offset:(NSUInteger)offset];
@@ -1791,6 +1937,7 @@ int32_t bm_cb_wait_until_scheduled(uint64_t cb) {
     return BM_OK;
 }
 
+// Legacy C ABI: the caller owns the backing memory until completion.
 int32_t bm_cb_add_completed_counter(uint64_t cb, uint64_t counter_addr) {
     @autoreleasepool {
         id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)(void *)(uintptr_t)cb;
@@ -1798,8 +1945,8 @@ int32_t bm_cb_add_completed_counter(uint64_t cb, uint64_t counter_addr) {
             bm_set_error("invalid command buffer handle");
             return BM_ERR_INVALID;
         }
-        if (counter_addr == 0) {
-            bm_set_error("completion counter address is null");
+        if (counter_addr == 0 || counter_addr % _Alignof(uint64_t)) {
+            bm_set_error("completion counter address is null or misaligned");
             return BM_ERR_INVALID;
         }
         uint64_t *counter = (uint64_t *)(uintptr_t)counter_addr;
@@ -1807,6 +1954,40 @@ int32_t bm_cb_add_completed_counter(uint64_t cb, uint64_t counter_addr) {
             (void)buffer;
             __atomic_fetch_add(counter, 1, __ATOMIC_SEQ_CST);
         }];
+    }
+    return BM_OK;
+}
+
+int32_t bm_cb_add_completed_buffer(uint64_t cb, uint64_t buffer) {
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)(void *)(uintptr_t)cb;
+        if (!cmd) {
+            bm_set_error("invalid command buffer handle");
+            return BM_ERR_INVALID;
+        }
+        id<MTLBuffer> buf = nil;
+        int32_t rc = bm_buffer_check(buffer, 0, sizeof(uint64_t), &buf);
+        if (rc != BM_OK) return rc;
+        // Capture the buffer strongly, including for unretained command buffers.
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> unused) {
+            (void)unused;
+            __atomic_fetch_add((uint64_t *)buf.contents, 1, __ATOMIC_SEQ_CST);
+        }];
+    }
+    return BM_OK;
+}
+
+int32_t bm_buffer_counter_value(uint64_t buffer, uint64_t *out_value) {
+    if (!out_value) {
+        bm_set_error("bm_buffer_counter_value: null out_value");
+        return BM_ERR_INVALID;
+    }
+    *out_value = 0;
+    @autoreleasepool {
+        id<MTLBuffer> buf = nil;
+        int32_t rc = bm_buffer_check(buffer, 0, sizeof(uint64_t), &buf);
+        if (rc != BM_OK) return rc;
+        *out_value = __atomic_load_n((uint64_t *)buf.contents, __ATOMIC_SEQ_CST);
     }
     return BM_OK;
 }

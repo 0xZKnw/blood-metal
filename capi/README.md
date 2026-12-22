@@ -83,6 +83,13 @@ The 54 added exports cover the typed `metal` parity surface (81 `blood_metal_*` 
   are `BM_ERR_RANGE`. Private buffers reject CPU read/write with `BM_ERR_API` (use a blit encoder).
   No-copy buffers require a non-null page-aligned host pointer and nonzero length; the host must
   keep that memory alive while the handle exists.
+- **Typed transfers**: `buffer_write_u16` / `buffer_read_u16` use element offsets
+  and counts. `encoder_set_u32s` / `encoder_set_u64s` take 1–1024 / 1–512 elements.
+  `encoder_set_buffers(enc, first, pairs, pairs_len)` takes alternating `uint64_t`
+  handles and byte offsets. `pairs_len` is the number of words, twice the slot count.
+- **Pipeline cache**: `library_new_pipeline_cache(lib, out)`, `pipeline_cache_get(cache,
+  name, name_len, out)`, `pipeline_cache_count(cache)`. Release the cache and every
+  returned pipeline independently, including cache hits.
 - **Compile options**: `compile_options_new()` (release with `blood_metal_release`),
   `compile_options_set_fast_math(opts, enabled)` (void), `compile_options_set_language_version(opts,
   version) -> i32` (`0`=3.0, `1`=3.1, `2`=3.2, `3`=4.0, `4`=4.1; other values `BM_ERR_RANGE`;
@@ -118,9 +125,11 @@ The 54 added exports cover the typed `metal` parity surface (81 `blood_metal_*` 
   `queue_remove_residency_set(q, set)`; unavailable sets return `BM_ERR_UNSUPPORTED`.
 - **Queue/capture**: `queue_new_command_buffer_unretained(q, out)`,
   `queue_new_command_buffer_with_descriptor(q, retained: i32, out)`,
-  `cb_wait_until_scheduled(cb)`, `cb_add_completed_counter(cb, counter_addr: u64)` (increments the
-  little-endian u64 at a shared buffer's `contents_ptr` from a completion handler; pass `0` ->
-  `BM_ERR_INVALID`), `capture_supported() -> i32`, `device_start_capture(dev, path, len)`,
+  `cb_wait_until_scheduled(cb)`, `cb_add_completed_buffer(cb, buf)` (retains a shared
+  buffer of at least eight bytes and atomically increments the first `u64`),
+  `buffer_counter_value(buf, out)` (atomic read). The legacy `cb_add_completed_counter`
+  accepts a raw address; the caller owns the aligned storage until completion.
+  `capture_supported() -> i32`, `device_start_capture(dev, path, len)`,
   `stop_capture()`. Capture to a `.gputrace` document is often unavailable outside a GUI/debug
   session; callers should gate on `capture_supported()` and handle `BM_ERR_UNSUPPORTED`.
 

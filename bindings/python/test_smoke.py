@@ -146,6 +146,12 @@ def main() -> int:
         library = dev.new_library(bm.VECTOR_ADD_MSL)
         function = library.function("add_f32")
         pipeline = dev.new_pipeline(function)
+        with library.new_pipeline_cache() as cache:
+            with cache.get("add_f32") as p, cache.get("add_f32") as hit:
+                assert p.handle == hit.handle and cache.count == 1
+        with dev.new_buffer(6) as words:
+            words.write_u16([32768, 65535], 1)
+            assert words.read_u16(2, 1) == [32768, 65535]
         max_threads = pipeline.max_threads
         print(f"pipeline max threads per threadgroup: {max_threads}")
         assert max_threads >= 64
@@ -160,9 +166,7 @@ def main() -> int:
         cb = queue.new_command_buffer()
         enc = cb.compute_encoder()
         enc.set_pipeline(pipeline)
-        enc.set_buffer(0, buf_a, 0)
-        enc.set_buffer(1, buf_b, 0)
-        enc.set_buffer(2, buf_out, 0)
+        enc.set_buffers(0, [(buf_a, 0), (buf_b, 0), (buf_out, 0)])
         enc.dispatch(16, 1, 1, 64, 1, 1)
         enc.end()
         cb.commit()
@@ -272,7 +276,7 @@ def main() -> int:
             )
 
         # --- no-copy buffer wraps page-aligned host memory ---------------------
-        page = 4096
+        page = mmap.PAGESIZE
         mm = mmap.mmap(-1, page)
         try:
             addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
@@ -481,7 +485,7 @@ def main() -> int:
                             deadline = time.time() + 2.0
                             count = 0
                             while time.time() < deadline:
-                                count = struct.unpack("<Q", counter.read(8))[0]
+                                count = counter.counter_value()
                                 if count != 0:
                                     break
                                 time.sleep(0.01)

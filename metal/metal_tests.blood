@@ -633,6 +633,25 @@ test "argument buffer encoder drives a kernel" {
         assert encd.encoded_length() > 0
         assert encd.alignment() > 0
         let argbuf = dev.new_buffer(encd.encoded_length() + 64)?
+        let short = try {
+            encd.set_argument_buffer(argbuf, 65)?
+            false
+        } catch { Error { message } => message.contains("range") }
+        assert short
+        if encd.alignment() > 1 {
+            let misaligned = try {
+                encd.set_argument_buffer(argbuf, 1)?
+                false
+            } catch { Error { message } => message.contains("misaligned") }
+            assert misaligned
+        }
+        let hidden = dev.new_buffer_with_storage(argbuf.length(), .Private)?
+        let inaccessible = try {
+            encd.set_argument_buffer(hidden, 0)?
+            false
+        } catch { Error { message } => message.contains("private") }
+        assert inaccessible
+        hidden.close()
         encd.set_argument_buffer(argbuf, 0)?
         encd.set_buffer(0, a, 0)?
         encd.set_buffer(1, out, 0)?
@@ -707,9 +726,7 @@ test "MTLEvent cross-queue sync, completion handler, queue descriptors and resid
         let t0: u64 = std.perf.now_ns()
         let observed: bool = false
         while !observed && (std.perf.now_ns() - t0) < 2000000000u64 {
-            let cbytes: [u8; 8] = [0; 8]
-            counter.read(0, mut cbytes)?
-            if cbytes[0] != 0 {
+            if counter.counter_value()? == 1 {
                 observed = true
             }
         }
@@ -774,6 +791,97 @@ test "capture API reports support and round-trips when enabled" {
             cb.close()
             q.close()
         }
+        dev.close()
+        ()
+    }
+}
+
+test "completion buffers are length checked and retained across early close" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let queue = dev.new_queue()?
+        let cb = queue.new_command_buffer_unretained()?
+        let short = dev.new_buffer(7)?
+        let private_buf = dev.new_buffer_with_storage(8, .Private)?
+        let invalid = try {
+            cb.add_completed_counter(short)?
+            false
+        } catch { Error { message } => message.contains("range") }
+        assert invalid
+        let inaccessible = try {
+            cb.add_completed_counter(private_buf)?
+            false
+        } catch { Error { message } => message.contains("private") }
+        assert inaccessible
+        let transient = dev.new_buffer(8)?
+        cb.add_completed_counter(transient)?
+        transient.close()
+        cb.commit()?
+        cb.wait()?
+        cb.close()
+        private_buf.close()
+        short.close()
+        queue.close()
+        dev.close()
+        ()
+    }
+}
+
+test "u16 elements and inline integer arrays preserve offsets and high bits" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let queue = dev.new_queue()?
+        let lib = dev.new_library("""
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void words(device ushort* w [[buffer(0)]], constant uint* a [[buffer(1)]],
+                          constant ulong* b [[buffer(2)]]) {
+            w[a[0]] += ushort(a[1] >> 16) + ushort(b[1] >> 48);
+        }
+        """)?
+        let func = lib.new_function("words")?
+        let pipe = dev.new_pipeline(func)?
+        let buf = dev.new_buffer(6)?
+        let words: [u16; 2] = [32768, 65535]
+        buf.write_u16(1, words)?
+        let overflow = try {
+            buf.write_u16(9223372036854775808u64, words)?
+            false
+        } catch { Error { message } => message.contains("overflow") }
+        assert overflow
+        let got: [u16; 2] = [0; 2]
+        let past = try {
+            buf.read_u16(2, mut got)?
+            false
+        } catch { Error { message } => message.contains("range") }
+        assert past
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        let big: [u64; 513] = [0; 513]
+        let rejected = try {
+            enc.set_u64s(2, big)?
+            false
+        } catch { Error { message } => message.contains("512") }
+        assert rejected
+        enc.set_pipeline(pipe)?
+        enc.set_buffer(0, buf, 0)?
+        let a: [u32; 2] = [1, 0x30000]
+        let b: [u64; 2] = [0, 0x7000000000000]
+        enc.set_u32s(1, a)?
+        enc.set_u64s(2, b)?
+        enc.dispatch(1, 1, 1, 1, 1, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        buf.read_u16(1, mut got)?
+        assert got[0] == 32778 && got[1] == 65535
+        enc.close()
+        cb.close()
+        buf.close()
+        pipe.close()
+        func.close()
+        lib.close()
+        queue.close()
         dev.close()
         ()
     }

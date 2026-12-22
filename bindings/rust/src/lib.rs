@@ -225,11 +225,22 @@ unsafe extern "C" {
         out: *mut u64,
     ) -> i32;
     fn blood_metal_device_new_pipeline(dev: u64, func: u64, out: *mut u64) -> i32;
+    fn blood_metal_library_new_pipeline_cache(lib: u64, out: *mut u64) -> i32;
+    fn blood_metal_pipeline_cache_get(
+        cache: u64,
+        name: *const u8,
+        len: usize,
+        out: *mut u64,
+    ) -> i32;
+    fn blood_metal_pipeline_cache_count(cache: u64) -> u64;
     fn blood_metal_pipeline_max_threads(pipe: u64) -> u64;
 
     fn blood_metal_buffer_length(buf: u64) -> u64;
     fn blood_metal_buffer_write(buf: u64, offset: u64, src: *const u8, len: usize) -> i32;
     fn blood_metal_buffer_read(buf: u64, offset: u64, dst: *mut u8, len: usize) -> i32;
+    fn blood_metal_buffer_write_u16(buf: u64, offset: u64, src: *const u16, count: usize) -> i32;
+    fn blood_metal_buffer_read_u16(buf: u64, offset: u64, dst: *mut u16, count: usize) -> i32;
+    fn blood_metal_buffer_counter_value(buf: u64, out: *mut u64) -> i32;
     fn blood_metal_buffer_write_f32(
         buf: u64,
         elem_offset: u64,
@@ -242,6 +253,9 @@ unsafe extern "C" {
     fn blood_metal_cb_new_compute_encoder(cb: u64, out: *mut u64) -> i32;
     fn blood_metal_encoder_set_pipeline(enc: u64, pipe: u64) -> i32;
     fn blood_metal_encoder_set_buffer(enc: u64, index: u64, buf: u64, offset: u64) -> i32;
+    fn blood_metal_encoder_set_buffers(enc: u64, first: u64, pairs: *const u64, len: usize) -> i32;
+    fn blood_metal_encoder_set_u32s(enc: u64, index: u64, src: *const u32, len: usize) -> i32;
+    fn blood_metal_encoder_set_u64s(enc: u64, index: u64, src: *const u64, len: usize) -> i32;
     fn blood_metal_encoder_set_bytes(enc: u64, index: u64, src: *const u8, len: usize) -> i32;
     fn blood_metal_encoder_dispatch(
         enc: u64,
@@ -377,7 +391,7 @@ unsafe extern "C" {
         out: *mut u64,
     ) -> i32;
     fn blood_metal_cb_wait_until_scheduled(cb: u64) -> i32;
-    fn blood_metal_cb_add_completed_counter(cb: u64, counter_addr: u64) -> i32;
+    fn blood_metal_cb_add_completed_buffer(cb: u64, buffer: u64) -> i32;
     fn blood_metal_capture_supported() -> i32;
     fn blood_metal_device_start_capture(dev: u64, path: *const u8, path_len: usize) -> i32;
     fn blood_metal_stop_capture() -> i32;
@@ -462,6 +476,7 @@ handle_type!(Queue);
 handle_type!(Library);
 handle_type!(Function);
 handle_type!(Pipeline);
+handle_type!(PipelineCache);
 handle_type!(CommandBuffer);
 handle_type!(Encoder);
 handle_type!(BlitEncoder);
@@ -647,6 +662,26 @@ impl Buffer {
         check(unsafe { blood_metal_buffer_read(self.0, offset, dst.as_mut_ptr(), dst.len()) })
     }
 
+    pub fn write_u16(&self, offset: u64, data: &[u16]) -> Result<()> {
+        check(unsafe { blood_metal_buffer_write_u16(self.0, offset, data.as_ptr(), data.len()) })
+    }
+
+    pub fn read_u16_into(&self, offset: u64, dst: &mut [u16]) -> Result<()> {
+        check(unsafe { blood_metal_buffer_read_u16(self.0, offset, dst.as_mut_ptr(), dst.len()) })
+    }
+
+    pub fn read_u16(&self, offset: u64, count: usize) -> Result<Vec<u16>> {
+        let mut out = vec![0; count];
+        self.read_u16_into(offset, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn counter_value(&self) -> Result<u64> {
+        let mut value = 0;
+        check(unsafe { blood_metal_buffer_counter_value(self.0, &mut value) })?;
+        Ok(value)
+    }
+
     pub fn write_f32(&self, elem_offset: u64, data: &[f32]) -> Result<()> {
         check(unsafe {
             blood_metal_buffer_write_f32(self.0, elem_offset, data.as_ptr(), data.len())
@@ -677,12 +712,30 @@ impl Buffer {
 }
 
 impl Library {
+    pub fn new_pipeline_cache(&self) -> Result<PipelineCache> {
+        new_handle(|out| unsafe { blood_metal_library_new_pipeline_cache(self.0, out) })
+            .map(PipelineCache)
+    }
+
     pub fn function(&self, name: &str) -> Result<Function> {
         let bytes = name.as_bytes();
         new_handle(|out| unsafe {
             blood_metal_library_new_function(self.0, bytes.as_ptr(), bytes.len(), out)
         })
         .map(Function)
+    }
+}
+
+impl PipelineCache {
+    pub fn get(&self, name: &str) -> Result<Pipeline> {
+        new_handle(|out| unsafe {
+            blood_metal_pipeline_cache_get(self.0, name.as_ptr(), name.len(), out)
+        })
+        .map(Pipeline)
+    }
+
+    pub fn count(&self) -> u64 {
+        unsafe { blood_metal_pipeline_cache_count(self.0) }
     }
 }
 
@@ -759,14 +812,7 @@ impl CommandBuffer {
     /// Increments the little-endian u64 at the start of a shared 8-byte counter buffer on
     /// completion.
     pub fn add_completed_counter(&self, counter: &Buffer) -> Result<()> {
-        let addr = counter.contents_address();
-        if addr == 0 {
-            return Err(Error {
-                code: ERR_INVALID,
-                message: "completion counter buffer has no CPU-visible contents".to_string(),
-            });
-        }
-        check(unsafe { blood_metal_cb_add_completed_counter(self.0, addr) })
+        check(unsafe { blood_metal_cb_add_completed_buffer(self.0, counter.0) })
     }
 
     pub fn status(&self) -> CmdStatus {
@@ -781,6 +827,30 @@ impl Encoder {
 
     pub fn set_buffer(&self, index: u64, buffer: &Buffer, offset: u64) -> Result<()> {
         check(unsafe { blood_metal_encoder_set_buffer(self.0, index, buffer.0, offset) })
+    }
+
+    pub fn set_buffers(&self, first: u64, bindings: &[(&Buffer, u64)]) -> Result<()> {
+        if bindings.len() > 31 {
+            return Err(Error {
+                code: ERR_RANGE,
+                message: "expected at most 31 buffer bindings".into(),
+            });
+        }
+        let mut pairs = [0; 62];
+        for (pair, &(buf, offset)) in pairs.chunks_exact_mut(2).zip(bindings) {
+            pair.copy_from_slice(&[buf.0, offset]);
+        }
+        check(unsafe {
+            blood_metal_encoder_set_buffers(self.0, first, pairs.as_ptr(), bindings.len() * 2)
+        })
+    }
+
+    pub fn set_u32s(&self, index: u64, data: &[u32]) -> Result<()> {
+        check(unsafe { blood_metal_encoder_set_u32s(self.0, index, data.as_ptr(), data.len()) })
+    }
+
+    pub fn set_u64s(&self, index: u64, data: &[u64]) -> Result<()> {
+        check(unsafe { blood_metal_encoder_set_u64s(self.0, index, data.as_ptr(), data.len()) })
     }
 
     /// Binds inline bytes at buffer `index` (Metal allows at most 4096 bytes).

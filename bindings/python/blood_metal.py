@@ -166,11 +166,17 @@ def _bind(lib: ctypes.CDLL) -> None:
     proto("blood_metal_device_new_library_source", i32, [u64, vp, sz, pu64])
     proto("blood_metal_library_new_function", i32, [u64, vp, sz, pu64])
     proto("blood_metal_device_new_pipeline", i32, [u64, u64, pu64])
+    proto("blood_metal_library_new_pipeline_cache", i32, [u64, pu64])
+    proto("blood_metal_pipeline_cache_get", i32, [u64, vp, sz, pu64])
+    proto("blood_metal_pipeline_cache_count", u64, [u64])
     proto("blood_metal_pipeline_max_threads", u64, [u64])
 
     proto("blood_metal_buffer_length", u64, [u64])
     proto("blood_metal_buffer_write", i32, [u64, u64, vp, sz])
     proto("blood_metal_buffer_read", i32, [u64, u64, vp, sz])
+    proto("blood_metal_buffer_write_u16", i32, [u64, u64, vp, sz])
+    proto("blood_metal_buffer_read_u16", i32, [u64, u64, vp, sz])
+    proto("blood_metal_buffer_counter_value", i32, [u64, pu64])
     proto("blood_metal_buffer_write_f32", i32, [u64, u64, vp, sz])
     proto("blood_metal_buffer_read_f32", i32, [u64, u64, vp, sz])
 
@@ -178,6 +184,9 @@ def _bind(lib: ctypes.CDLL) -> None:
     proto("blood_metal_cb_new_compute_encoder", i32, [u64, pu64])
     proto("blood_metal_encoder_set_pipeline", i32, [u64, u64])
     proto("blood_metal_encoder_set_buffer", i32, [u64, u64, u64, u64])
+    proto("blood_metal_encoder_set_buffers", i32, [u64, u64, vp, sz])
+    proto("blood_metal_encoder_set_u32s", i32, [u64, u64, vp, sz])
+    proto("blood_metal_encoder_set_u64s", i32, [u64, u64, vp, sz])
     proto("blood_metal_encoder_set_bytes", i32, [u64, u64, vp, sz])
     proto(
         "blood_metal_encoder_dispatch",
@@ -291,6 +300,7 @@ def _bind(lib: ctypes.CDLL) -> None:
     )
     proto("blood_metal_cb_wait_until_scheduled", i32, [u64])
     proto("blood_metal_cb_add_completed_counter", i32, [u64, u64])
+    proto("blood_metal_cb_add_completed_buffer", i32, [u64, u64])
     proto("blood_metal_capture_supported", i32, [])
     proto("blood_metal_device_start_capture", i32, [u64, vp, sz])
     proto("blood_metal_stop_capture", i32, [])
@@ -387,7 +397,7 @@ class _Handle:
 
 
 class Buffer(_Handle):
-    """Shared-storage ``MTLBuffer`` with checked byte and f32 access."""
+    """``MTLBuffer`` with checked byte, u16 and f32 access for shared storage."""
 
     @property
     def length(self) -> int:
@@ -406,6 +416,22 @@ class Buffer(_Handle):
             buf = (ctypes.c_ubyte * length)()
         _check(_raw().blood_metal_buffer_read(self._handle, int(offset), buf, length))
         return bytes(buf) if length else b""
+
+    def write_u16(self, values: Sequence[int], elem_offset: int = 0) -> None:
+        raw = struct.pack(f"={len(values)}H", *values)
+        _check(_raw().blood_metal_buffer_write_u16(self._handle, elem_offset, raw, len(values)))
+
+    def read_u16(self, count: int, elem_offset: int = 0) -> List[int]:
+        if count < 0:
+            raise ValueError("count must be non-negative")
+        arr = (ctypes.c_uint16 * count)()
+        _check(_raw().blood_metal_buffer_read_u16(self._handle, elem_offset, arr, count))
+        return list(arr)
+
+    def counter_value(self) -> int:
+        value = ctypes.c_uint64()
+        _check(_raw().blood_metal_buffer_counter_value(self._handle, ctypes.byref(value)))
+        return value.value
 
     def write_f32(self, values: Iterable[float], elem_offset: int = 0) -> None:
         vals = [float(v) for v in values]
@@ -451,6 +477,9 @@ class Function(_Handle):
 class Library(_Handle):
     """Runtime-compiled ``MTLLibrary``."""
 
+    def new_pipeline_cache(self) -> PipelineCache:
+        return PipelineCache(_new_handle(_raw().blood_metal_library_new_pipeline_cache, self._handle))
+
     def function(self, name: Union[str, bytes]) -> Function:
         raw = _bytes_of(name)
         handle = _new_handle(
@@ -471,6 +500,16 @@ class Pipeline(_Handle):
         return int(_raw().blood_metal_pipeline_thread_execution_width(self._handle))
 
 
+class PipelineCache(_Handle):
+    def get(self, name: str) -> Pipeline:
+        key = name.encode("utf-8")
+        return Pipeline(_new_handle(_raw().blood_metal_pipeline_cache_get, self._handle, key, len(key)))
+
+    @property
+    def count(self) -> int:
+        return int(_raw().blood_metal_pipeline_cache_count(self._handle))
+
+
 class Encoder(_Handle):
     """``MTLComputeCommandEncoder``."""
 
@@ -487,6 +526,19 @@ class Encoder(_Handle):
                 self._handle, int(index), _handle_of(buffer), int(offset)
             )
         )
+
+    def set_buffers(self, first: int, bindings: Sequence[Tuple[Buffer, int]]) -> None:
+        pairs = [word for buf, offset in bindings for word in (buf.handle, offset)]
+        raw = struct.pack(f"={len(pairs)}Q", *pairs)
+        _check(_raw().blood_metal_encoder_set_buffers(self._handle, first, raw, len(pairs)))
+
+    def set_u32s(self, index: int, values: Sequence[int]) -> None:
+        raw = struct.pack(f"={len(values)}I", *values)
+        _check(_raw().blood_metal_encoder_set_u32s(self._handle, index, raw, len(values)))
+
+    def set_u64s(self, index: int, values: Sequence[int]) -> None:
+        raw = struct.pack(f"={len(values)}Q", *values)
+        _check(_raw().blood_metal_encoder_set_u64s(self._handle, index, raw, len(values)))
 
     def set_bytes(self, index: int, data) -> None:
         raw = _bytes_of(data)
@@ -699,18 +751,11 @@ class CommandBuffer(_Handle):
         _check(_raw().blood_metal_cb_wait_until_scheduled(self._handle))
 
     def add_completed_counter(self, counter) -> None:
-        """Increments the little-endian u64 in a shared 8-byte buffer on completion."""
+        """Retains a shared Buffer. Legacy integer addresses remain caller-owned."""
         if isinstance(counter, int):
-            addr = counter
+            _check(_raw().blood_metal_cb_add_completed_counter(self._handle, counter))
         else:
-            addr = int(counter.contents_address)
-        if addr == 0:
-            raise MetalError(
-                ERR_INVALID, "completion counter buffer has no CPU-visible contents"
-            )
-        _check(
-            _raw().blood_metal_cb_add_completed_counter(self._handle, addr)
-        )
+            _check(_raw().blood_metal_cb_add_completed_buffer(self._handle, counter.handle))
 
     @property
     def status(self) -> int:

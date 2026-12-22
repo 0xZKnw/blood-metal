@@ -1,0 +1,93 @@
+namespace metal
+
+test "pipeline cache retains its library, caches successes and returns independent handles" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let lib = dev.new_library(ADD_MSL)?
+        let cache = lib.new_pipeline_cache()?
+        lib.close()
+        let missing = try {
+            let p = cache.get("missing")?
+            p.close()
+            false
+        } catch { Error { message } => message.contains("not found") }
+        assert missing
+        assert cache.count() == 0
+        let first = cache.get("add_f32")?
+        let other = cache.get("add_f32")?
+        assert first.handle == other.handle
+        assert cache.count() == 1
+        first.close()
+        cache.close()
+        assert other.max_threads() > 0
+        other.close()
+        ()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bind_grid(enc: Encoder, src: Buffer, out: Buffer) needs { MetalSys } fails { Error } {
+    enc.set_u32s(0, [37u32])?
+    enc.set_buffers(1, [src.at(16), out.at(16)])?
+}
+
+test "batch binding validates every slot before mutation and dispatches partial edge groups" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let lib = dev.new_library("""
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void grid(constant uint& width [[buffer(0)]], device const ushort* src [[buffer(1)]],
+                         device ushort* dst [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
+            dst[p.y * width + p.x] = src[p.x] + p.y;
+        }
+        """)?
+        defer lib.close()
+        let cache = lib.new_pipeline_cache()?
+        defer cache.close()
+        let pipe = cache.get("grid")?
+        defer pipe.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let src = dev.new_buffer(37 * 2 + 16)?
+        defer src.close()
+        let out = dev.new_buffer(37 * 11 * 2 + 16)?
+        defer out.close()
+        let row: [u16; 37] = [5; 37]
+        let prefix: [u16; 8] = [99; 8]
+        src.write_u16(0, prefix)?
+        src.write_u16(8, row)?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        bind_grid(enc, src, out)?
+        let bad_offset = try {
+            enc.set_buffers(1, [src.at(0), out.at(out.length())])?
+            false
+        } catch { Error { message } => message.contains("offset") }
+        assert bad_offset
+        let bad_index = try {
+            enc.set_buffers(30, [src.at(0), out.at(0)])?
+            false
+        } catch { Error { message } => message.contains("slots") }
+        assert bad_index
+        let empty = try {
+            enc.dispatch_1d(pipe, 0)?
+            false
+        } catch { Error { message } => message.contains("dimensions") }
+        assert empty
+        enc.dispatch_2d(pipe, 37, 11)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got: [u16; 407] = [0; 407]
+        out.read_u16(8, mut got)?
+        for i in 0..407u64 {
+            assert got[i].to_u64() == 5 + i / 37
+        }
+        ()
+    }
+}

@@ -62,6 +62,9 @@ int32_t bm_device_new_library_from_file(uint64_t device, const uint8_t *path, si
 int32_t bm_device_new_library_from_bytes(uint64_t device, const uint8_t *data, size_t data_len, uint64_t *out_library);
 int32_t bm_library_new_function(uint64_t library, const uint8_t *name, size_t name_len, uint64_t *out_function);
 int32_t bm_device_new_pipeline(uint64_t device, uint64_t function, uint64_t *out_pipeline);
+int32_t bm_library_new_pipeline_cache(uint64_t library, uint64_t *out_cache);
+int32_t bm_pipeline_cache_get(uint64_t cache, const uint8_t *name, size_t name_len, uint64_t *out_pipeline);
+uint64_t bm_pipeline_cache_count(uint64_t cache);
 uint64_t bm_pipeline_max_threads(uint64_t pipeline);
 uint64_t bm_pipeline_thread_execution_width(uint64_t pipeline);
 
@@ -82,6 +85,8 @@ int32_t bm_heap_new_buffer(uint64_t heap, uint64_t length, uint64_t *out_buffer)
 uint64_t bm_buffer_length(uint64_t buffer);
 int32_t bm_buffer_write(uint64_t buffer, uint64_t offset, const uint8_t *src, size_t len);
 int32_t bm_buffer_read(uint64_t buffer, uint64_t offset, uint8_t *dst, size_t len);
+int32_t bm_buffer_write_u16(uint64_t buffer, uint64_t elem_offset, const uint16_t *src, size_t count);
+int32_t bm_buffer_read_u16(uint64_t buffer, uint64_t elem_offset, uint16_t *dst, size_t count);
 int32_t bm_buffer_write_f32(uint64_t buffer, uint64_t elem_offset, const float *src, size_t count);
 int32_t bm_buffer_read_f32(uint64_t buffer, uint64_t elem_offset, float *dst, size_t count);
 
@@ -142,7 +147,11 @@ int32_t bm_cb_new_compute_encoder(uint64_t cb, uint64_t *out_encoder);
 int32_t bm_cb_new_blit_encoder(uint64_t cb, uint64_t *out_blit);
 int32_t bm_encoder_set_pipeline(uint64_t encoder, uint64_t pipeline);
 int32_t bm_encoder_set_buffer(uint64_t encoder, uint64_t index, uint64_t buffer, uint64_t offset);
+// Consecutive slots; pairs is [buffer0, byte_offset0, ...], count in uint64_t words.
+int32_t bm_encoder_set_buffers(uint64_t encoder, uint64_t first, const uint64_t *pairs, size_t count);
 int32_t bm_encoder_set_bytes(uint64_t encoder, uint64_t index, const uint8_t *src, size_t len);
+int32_t bm_encoder_set_u32s(uint64_t encoder, uint64_t index, const uint32_t *src, size_t count);
+int32_t bm_encoder_set_u64s(uint64_t encoder, uint64_t index, const uint64_t *src, size_t count);
 int32_t bm_encoder_dispatch(
     uint64_t encoder,
     uint64_t gx, uint64_t gy, uint64_t gz,
@@ -185,6 +194,8 @@ int32_t bm_cb_commit(uint64_t cb);
 int32_t bm_cb_wait(uint64_t cb);
 int32_t bm_cb_wait_until_scheduled(uint64_t cb);
 int32_t bm_cb_add_completed_counter(uint64_t cb, uint64_t counter_addr);
+int32_t bm_cb_add_completed_buffer(uint64_t cb, uint64_t buffer);
+int32_t bm_buffer_counter_value(uint64_t buffer, uint64_t *out_value);
 int32_t bm_cb_status(uint64_t cb);
 uint64_t bm_cb_gpu_time_ns(uint64_t cb);
 uint64_t bm_cb_error(uint64_t cb, uint8_t *buf, size_t len);
