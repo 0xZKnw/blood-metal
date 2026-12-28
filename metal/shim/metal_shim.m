@@ -1831,7 +1831,7 @@ static MTLBindingAccess bm_binding_access(uint32_t access) {
 }
 
 int32_t bm_device_new_argument_encoder(
-    uint64_t device, const uint32_t *entries, size_t entries_bytes, uint64_t *out_encoder) {
+    uint64_t device, const uint8_t *entries, size_t entries_bytes, uint64_t *out_encoder) {
     if (out_encoder == NULL) {
         bm_set_error("bm_device_new_argument_encoder: null out_encoder");
         return BM_ERR_INVALID;

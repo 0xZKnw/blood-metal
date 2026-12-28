@@ -181,7 +181,7 @@ These bindings illustrate patterns worth copying when extending the shim:
   struct pointer. `ArgumentDescriptor` is serialized by `argument_descriptor_bytes` into
   20-byte records: five little-endian `u32`s in field order (`kind`, `access`, `index`,
   `array_length`, `texture_type`). `bm_device_new_argument_encoder` takes
-  `(const uint32_t *entries, size_t entries_bytes, ...)`, rejects NULL/empty/non-multiple-of-20
+  `(const uint8_t *entries, size_t entries_bytes, ...)`, rejects NULL/empty/non-multiple-of-20
   payloads (`BM_ERR_RANGE`), decodes the five fields per record, validates kind/access codes,
   and maps them to `MTLArgumentDescriptor`. Keep the header comment, Blood packing function,
   and shim decoding in lockstep. The resulting argument buffer is bound to a compute encoder
