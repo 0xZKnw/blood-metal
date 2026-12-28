@@ -1,5 +1,7 @@
 # blood-metal
 
+[![BloodPkg](https://bloodpkg.org/badge/0xzknw/blood-metal.svg)](https://bloodpkg.org/pkg/0xzknw/blood-metal/)
+
 General-purpose [Apple Metal](https://developer.apple.com/metal/) compute bindings for [Blood](https://blood-lang.org) on Apple Silicon. Compile a shader, bind buffers or textures, and run GPU work from Blood, C, Python or Rust.
 
 The `metal` package handles compute, transfers, synchronization and profiling. Image filters, simulations, numerical kernels and other application code can share this layer and keep their own shaders and data formats in separate packages. Rendering and presentation are outside the current API.
