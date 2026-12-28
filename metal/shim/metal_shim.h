@@ -141,7 +141,7 @@ int32_t bm_cb_encode_wait_event(uint64_t cb, uint64_t event, uint64_t value);
 //   kind (0=pointer, 1=texture, 2=sampler), access (0=read, 1=read_write, 2=write),
 //   index, array_length (0 or 1 = non-array), texture_type (0=2D)
 int32_t bm_device_new_argument_encoder(
-    uint64_t device, const uint32_t *entries, size_t entries_bytes, uint64_t *out_encoder);
+    uint64_t device, const uint8_t *entries, size_t entries_bytes, uint64_t *out_encoder);
 // `entries_bytes` is the byte length of the packed descriptor array (20 bytes per descriptor).
 uint64_t bm_argument_encoder_encoded_length(uint64_t encoder);
 uint64_t bm_argument_encoder_alignment(uint64_t encoder);
